@@ -881,7 +881,7 @@ bool Renderer::recordRenderCommandBuffer() {
 
     assert(numInstances <= scene->getNumVertices() * sortBufferSizeMultiplier);
     writeTimestamp("sort_start", cmdBuffer);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 8; i++) {
         std::string i_string = std::to_string(i);
 //        writeTimestamp("hist_" + i_string + "_start", cmdBuffer);
 
