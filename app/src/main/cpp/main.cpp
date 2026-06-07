@@ -219,12 +219,12 @@ std::vector<std::string> getPlyFilesFromAssets(AAssetManager* mgr) {
 int main_cpp(const char *pose_path, android_app *state) {
 
     ProfilingMode profilingMode = NONE;
-    bool useValidationLayers;
-    bool noGuiFlag = false;
+    bool useValidationLayers = false;
+    bool noGuiFlag = true;
 
 #if defined(IS_DEBUG_BUILD)
     profilingMode = NONE;
-    noGuiFlag = false;
+    noGuiFlag = true;
 
     // for testing and debugging
     useValidationLayers = true;

@@ -49,10 +49,10 @@ VulkanContext::VulkanContext(const std::vector<std::string>& instance_extensions
         deviceExtensions.push_back("VK_KHR_portability_subset");
     #endif
 #endif
-    deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+//    deviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 
     if (validation_layers_enabled) {
-        deviceExtensions.push_back(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME);
+//        deviceExtensions.push_back(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME);
         instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
@@ -72,7 +72,7 @@ VulkanContext::VulkanContext(const std::vector<std::string>& instance_extensions
 void VulkanContext::createInstance() {
     LOGD("Creating new Instance");
     vk::ApplicationInfo appInfo = {
-        "Vulkan Splatting", VK_MAKE_VERSION(1, 0, 0), "No Engine", VK_MAKE_VERSION(1, 0, 0), VK_API_VERSION_1_3
+        "Vulkan Splatting", VK_MAKE_VERSION(1, 0, 0), "No Engine", VK_MAKE_VERSION(1, 0, 0), VK_API_VERSION_1_1
     };
 
     std::vector<const char *> requiredLayers;
@@ -150,6 +150,7 @@ bool VulkanContext::isDeviceSuitable(vk::PhysicalDevice device, std::optional<vk
                          [&extension](const vk::ExtensionProperties& supportedExtension) {
                              return strcmp(extension.c_str(), supportedExtension.extensionName) == 0;
                          }) == supportedExtensions.end()) {
+            LOGD("Extension NOT supported on this device: %s", extension.c_str());
             return false;
         }
     }
@@ -200,7 +201,15 @@ void VulkanContext::selectPhysicalDevice(std::optional<uint8_t> id, std::optiona
         }
     }
 
+//    physicalDevice = suitableDevices[0];
+    if (suitableDevices.empty()) {
+        throw std::runtime_error(
+                "No suitable Vulkan device found. "
+                "The device may not support all required extensions."
+        );
+    }
     physicalDevice = suitableDevices[0];
+
     for (auto& device: suitableDevices) {
         auto properties = device.getProperties();
         if (properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
@@ -290,8 +299,18 @@ void VulkanContext::createLogicalDevice(vk::PhysicalDeviceFeatures deviceFeature
     createInfo.pNext = &deviceFeatures11;
     deviceFeatures11.pNext = &deviceFeatures12;
 
-    vk::PhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeatures {true};
-    deviceFeatures12.pNext = &dynamicRenderingFeatures;
+//    vk::PhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeatures {true};
+//    deviceFeatures12.pNext = &dynamicRenderingFeatures;
+
+    bool hasDynamicRendering = std::find(
+            deviceExtensions.begin(), deviceExtensions.end(),
+            std::string(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
+    ) != deviceExtensions.end();
+
+    vk::PhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeatures{true};
+    if (hasDynamicRendering) {
+        deviceFeatures12.pNext = &dynamicRenderingFeatures;
+    }
 
     device = physicalDevice.createDeviceUnique(createInfo);
 
