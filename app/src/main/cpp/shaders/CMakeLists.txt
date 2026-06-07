@@ -12,7 +12,13 @@ file(GLOB_RECURSE GLSL_SOURCE_FILES
         "*.comp"
 )
 
-if (CMAKE_BUILD_TYPE MATCHES Debug AND NOT APPLE)
+#if (CMAKE_BUILD_TYPE MATCHES Debug AND NOT APPLE)
+#    list(APPEND GLSLC_DEFINE "-DDEBUG")
+#else ()
+#    list(APPEND GLSLC_DEFINE "-DNDEBUG")
+#endif ()
+
+if (CMAKE_BUILD_TYPE MATCHES Debug AND NOT APPLE AND NOT ANDROID)
     list(APPEND GLSLC_DEFINE "-DDEBUG")
 else ()
     list(APPEND GLSLC_DEFINE "-DNDEBUG")
@@ -46,7 +52,7 @@ foreach (GLSL ${GLSL_SOURCE_FILES})
     add_custom_command(
             OUTPUT ${SPIRV}
             COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders/"
-            COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} "--target-env" "vulkan1.3" -V ${GLSL} -o ${SPIRV} ${GLSLC_DEFINE}
+            COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} "--target-env" "vulkan1.1" -V ${GLSL} -o ${SPIRV} ${GLSLC_DEFINE}
             DEPENDS ${GLSL})
     list(APPEND SPIRV_BINARY_FILES ${SPIRV})
 

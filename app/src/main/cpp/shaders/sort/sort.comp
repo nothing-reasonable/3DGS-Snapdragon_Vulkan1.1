@@ -31,7 +31,7 @@
 
 */
 
-#version 460
+#version 450
 
 // for debugging
 #extension GL_EXT_debug_printf: enable
@@ -40,10 +40,11 @@
 #extension GL_KHR_shader_subgroup_basic: enable
 #extension GL_KHR_shader_subgroup_arithmetic: enable
 #extension GL_KHR_shader_subgroup_ballot: enable
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
-#ifndef APPLE
-#extension GL_EXT_shader_atomic_int64 : enable
-#endif
+#extension GL_KHR_shader_subgroup_shuffle : enable
+// #extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+// #ifndef APPLE
+// #extension GL_EXT_shader_atomic_int64 : enable
+// #endif
 
 #define WORKGROUP_SIZE 256// assert WORKGROUP_SIZE >= RADIX_SORT_BINS
 #define RADIX_SORT_BINS 256U
@@ -123,7 +124,8 @@ void main() {
     barrier();
 
     if (lID < RADIX_SORT_BINS) {
-        const uint sums_prefix_sum = subgroupBroadcast(subgroupExclusiveAdd(sums[lsID]), sID);
+        // const uint sums_prefix_sum = subgroupBroadcast(subgroupExclusiveAdd(sums[lsID]), sID);
+        const uint sums_prefix_sum = subgroupShuffle(subgroupExclusiveAdd(sums[lsID]), sID);
         const uint global_histogram = sums_prefix_sum + prefix_sum;
         global_offsets[lID] = global_histogram + local_histogram;
     }

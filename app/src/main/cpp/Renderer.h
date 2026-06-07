@@ -211,7 +211,9 @@ private:
 
     std::vector<vk::UniqueSemaphore> renderFinishedSemaphores;
 
-#ifdef __APPLE__
+#ifdef __ANDROID__
+    uint32_t numRadixSortBlocksPerWorkgroup = 64;  // Adreno 610 subgroup size
+#elif defined(__APPLE__)
     uint32_t numRadixSortBlocksPerWorkgroup = 256;
 #else
     uint32_t numRadixSortBlocksPerWorkgroup = 32;

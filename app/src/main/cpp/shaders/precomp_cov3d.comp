@@ -7,11 +7,11 @@
 #endif
 
 
-layout (std430, binding = 0) readonly buffer Vertices {
+layout (std430, binding = 0) buffer Vertices {
     Vertex vertices[];
 };
 
-layout (std430, binding = 1) writeonly buffer Cov3Ds {
+layout (std430, binding = 1) buffer Cov3Ds {
     float cov3ds[];
 };
 

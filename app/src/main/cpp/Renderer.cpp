@@ -337,7 +337,12 @@ void Renderer::createPreprocessPipeline() {
     uniformOutputSet->build();
 
     preprocessPipeline->addDescriptorSet(1, uniformOutputSet);
-    preprocessPipeline->build();
+    try {
+        preprocessPipeline->build();
+        LOGD("preprocessPipeline built OK");
+    } catch (std::exception& e) {
+        LOGD("preprocessPipeline FAILED: %s", e.what());
+    }
 }
 
 Renderer::Renderer(VulkanSplatting::RendererConfiguration& configuration, int scene_path_index) {
@@ -383,7 +388,12 @@ void Renderer::createPrefixSumPipeline() {
 
     prefixSumPipeline->addDescriptorSet(0, descriptorSet);
     prefixSumPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t));
-    prefixSumPipeline->build();
+    try {
+        prefixSumPipeline->build();
+        LOGD("prefixSumPipeline built OK");
+    } catch (std::exception& e) {
+        LOGD("prefixSumPipeline FAILED: %s", e.what());
+    }
 }
 
 void Renderer::createRadixSortPipeline() {
@@ -422,7 +432,12 @@ void Renderer::createRadixSortPipeline() {
     descriptorSet->build();
     sortHistPipeline->addDescriptorSet(0, descriptorSet);
     sortHistPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(RadixSortPushConstants));
-    sortHistPipeline->build();
+    try {
+        sortHistPipeline->build();
+        LOGD("sortHistPipeline built OK");
+    } catch (std::exception& e) {
+        LOGD("sortHistPipeline FAILED: %s", e.what());
+    }
 
     descriptorSet = std::make_shared<DescriptorSet>(context, FRAMES_IN_FLIGHT);
     descriptorSet->bindBufferToDescriptorSet(0, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
@@ -446,7 +461,12 @@ void Renderer::createRadixSortPipeline() {
     descriptorSet->build();
     sortPipeline->addDescriptorSet(0, descriptorSet);
     sortPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(RadixSortPushConstants));
-    sortPipeline->build();
+    try {
+        sortPipeline->build();
+        LOGD("sortPipeline built OK");
+    } catch (std::exception& e) {
+        LOGD("sortPipeline FAILED: %s", e.what());
+    }
 }
 
 void Renderer::createPreprocessSortPipeline() {
@@ -469,7 +489,12 @@ void Renderer::createPreprocessSortPipeline() {
 
     preprocessSortPipeline->addDescriptorSet(0, descriptorSet);
     preprocessSortPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t));
-    preprocessSortPipeline->build();
+    try {
+        preprocessSortPipeline->build();
+        LOGD("preprocessSortPipeline built OK");
+    } catch (std::exception& e) {
+        LOGD("preprocessSortPipeline FAILED: %s", e.what());
+    }
 }
 
 void Renderer::createTileBoundaryPipeline() {
@@ -492,7 +517,12 @@ void Renderer::createTileBoundaryPipeline() {
 
     tileBoundaryPipeline->addDescriptorSet(0, descriptorSet);
     tileBoundaryPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t));
-    tileBoundaryPipeline->build();
+    try {
+        tileBoundaryPipeline->build();
+        LOGD("tileBoundaryPipeline built OK");
+    } catch (std::exception& e) {
+        LOGD("tileBoundaryPipeline FAILED: %s", e.what());
+    }
 }
 
 void Renderer::createRenderPipeline() {
@@ -519,7 +549,12 @@ void Renderer::createRenderPipeline() {
     renderPipeline->addDescriptorSet(0, inputSet);
     renderPipeline->addDescriptorSet(1, outputSet);
     renderPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t) * 3); // Added useHalfResolution flag
-    renderPipeline->build();
+    try {
+        renderPipeline->build();
+        LOGD("renderPipeline built OK");
+    } catch (std::exception& e) {
+        LOGD("renderPipeline FAILED: %s", e.what());
+    }
 }
 
 void Renderer::draw() {

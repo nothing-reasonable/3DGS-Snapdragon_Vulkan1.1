@@ -3,11 +3,11 @@
 #include "./common.glsl"
 
 
-layout (std430, set = 0, binding = 0) readonly buffer Vertices {
+layout (std430, set = 0, binding = 0) buffer Vertices {
     Vertex vertices[];
 };
 
-layout (std430, set = 0, binding = 1) readonly buffer Cov3Ds {
+layout (std430, set = 0, binding = 1) buffer Cov3Ds {
     float cov3ds[];
 };
 
@@ -21,11 +21,11 @@ layout (std140, set = 1, binding = 0) uniform Params {
     float tan_fovy;
 };
 
-layout (std430, set = 1, binding = 1) writeonly buffer VertexAttributes {
+layout (std430, set = 1, binding = 1) buffer VertexAttributes {
     VertexAttribute attr[];
 };
 
-layout (std430, set = 1, binding = 2) writeonly buffer NumTilesOverlap {
+layout (std430, set = 1, binding = 2) buffer NumTilesOverlap {
     uint tiles_overlap[];
 };
 
