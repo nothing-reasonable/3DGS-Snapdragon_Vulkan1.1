@@ -1,5 +1,7 @@
 #include "GUIManager.h"
 
+#include <algorithm>
+
 #include <iostream>
 
 #include "imgui.h"
@@ -116,16 +118,19 @@ void GUIManager::buildGui() {
     float screenWidth = ImGui::GetIO().DisplaySize.x;
     float screenHeight = ImGui::GetIO().DisplaySize.y;
 
-    // same as main.cpp...
-    // TODO: find a way to only define this once
-    float buttonWidth = 300;
-    float buttonHeight = 70;
-    // top left corner of resolution button
-    float resolution_button_x = (screenWidth - buttonWidth) / 4;
-    float resolution_button_y = screenHeight - 80;
+    ButtonRect resolutionButton{}, sceneButton{};
+    bottomButtonRects(screenWidth, screenHeight, resolutionButton, sceneButton);
 
-    ImGui::SetNextWindowPos(ImVec2(resolution_button_x, resolution_button_y), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(buttonWidth, buttonHeight), ImGuiCond_Always);
+    // Centered text line inside the current button window.
+    auto centeredText = [](const ImVec4& color, const char* text) {
+        const float windowWidth = ImGui::GetWindowSize().x;
+        const float textWidth = ImGui::CalcTextSize(text).x;
+        ImGui::SetCursorPosX(std::max(0.0f, (windowWidth - textWidth) * 0.5f));
+        ImGui::TextColored(color, "%s", text);
+    };
+
+    ImGui::SetNextWindowPos(ImVec2(resolutionButton.x, resolutionButton.y), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(resolutionButton.width, resolutionButton.height), ImGuiCond_Always);
     ImGui::Begin("Resolution", nullptr, 
                 ImGuiWindowFlags_NoTitleBar | 
                 ImGuiWindowFlags_NoResize | 
@@ -138,8 +143,9 @@ void GUIManager::buildGui() {
     
     // Show current resolution status
     ImGui::SetWindowFontScale(1.5f);
-    ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "  PRESS TO TOGGLE");
-    ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.0f, 1.0f), " Resolution: %s", useHalfResolution ? "HALF" : "FULL");
+    centeredText(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "PRESS TO TOGGLE");
+    centeredText(ImVec4(1.0f, 0.9f, 0.0f, 1.0f),
+                 useHalfResolution ? "Resolution: HALF" : "Resolution: FULL");
 
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
@@ -147,12 +153,8 @@ void GUIManager::buildGui() {
 
     // start of new code
 
-    // top left corner of gui button
-    float gui_button_x = 3*(screenWidth - buttonWidth) / 4;
-    float gui_button_y = screenHeight - 80;
-
-    ImGui::SetNextWindowPos(ImVec2(gui_button_x, gui_button_y), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(buttonWidth, buttonHeight), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(sceneButton.x, sceneButton.y), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(sceneButton.width, sceneButton.height), ImGuiCond_Always);
 
     // Set the font scale before creating the window.
     ImGui::Begin("GUI Toggle", nullptr,
@@ -163,8 +165,8 @@ void GUIManager::buildGui() {
                  ImGuiWindowFlags_NoCollapse);
 
     ImGui::SetWindowFontScale(1.5f);
-    ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "  PRESS TO SWITCH");
-    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.0f, 1.0f), "       Scene");
+    centeredText(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "PRESS TO SWITCH");
+    centeredText(ImVec4(1.0f, 0.8f, 0.0f, 1.0f), "Scene");
 
     // end of new code
 
@@ -173,6 +175,17 @@ void GUIManager::buildGui() {
     if (mouseCapture) {
         ImGui::EndDisabled();
     }
+}
+
+void GUIManager::bottomButtonRects(float screenWidth, float screenHeight,
+                                   ButtonRect& resolutionButton, ButtonRect& sceneButton) {
+    const float margin = 12.0f;
+    const float gap = 12.0f;
+    const float height = 70.0f;
+    const float width = std::min(300.0f, (screenWidth - 2.0f * margin - gap) * 0.5f);
+    const float y = screenHeight - height - 10.0f;
+    resolutionButton = {screenWidth * 0.5f - gap * 0.5f - width, y, width, height};
+    sceneButton = {screenWidth * 0.5f + gap * 0.5f, y, width, height};
 }
 
 void GUIManager::pushTextMetric(const std::string& name, float value) {

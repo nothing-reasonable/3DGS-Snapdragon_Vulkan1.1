@@ -1,57 +1,82 @@
 #version 450
-#extension GL_GOOGLE_include_directive : enable
-#include "./common.glsl"
 
-#ifdef DEBUG
-#extension GL_EXT_debug_printf : enable
-#endif
+// Inclusive prefix sum of the per-splat tile counts, in place in `data`, in
+// three dispatches (selected by `mode`):
+//   0: every 256-element block scans itself in shared memory and writes its
+//      total to blockSums[block]
+//   1: one workgroup turns blockSums into exclusive block offsets
+//   2: every element adds the offset of its block
+// The old version needed log2(N) full passes with a barrier after each, which
+// cost ~40 ms for 150k splats on an Adreno 610.
+// Example: input [1, 3, 5, 8] -> output [1, 4, 9, 17].
 
-layout (std430, set = 0, binding = 0) buffer In {
-    uint src[];
+layout (std430, set = 0, binding = 0) buffer Data {
+    uint data[];
 };
 
-layout (std430, set = 0, binding = 1) buffer Out {
-    uint dst[];
+layout (std430, set = 0, binding = 1) buffer BlockSums {
+    uint blockSums[];   // needs (count + 255) / 256 entries
 };
 
 layout( push_constant ) uniform Constants
 {
-    uint timestep;
+    uint mode;
+    uint count;
 };
 
+#define WORKGROUP_SIZE 256u
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-uint power(uint base, uint exponent) {
-    uint result = 1;
-    for (uint i = 0; i < exponent; i++) {
-        result *= base;
+shared uint s_scan[WORKGROUP_SIZE];
+
+// Inclusive Hillis-Steele scan of s_scan; all invocations must call it.
+void scanShared(uint lid) {
+    for (uint offset = 1u; offset < WORKGROUP_SIZE; offset <<= 1) {
+        const uint v = lid >= offset ? s_scan[lid - offset] : 0u;
+        barrier();
+        s_scan[lid] += v;
+        barrier();
     }
-    return result;
 }
 
-// basically, compute the prefix sum in parallel. e.g. if
-// input  = [1, 3, 5, 8], then
-// output = [1, 4, 9, 17]
-// entry i of output is the sum of all values before it
 void main() {
-    uint index = gl_GlobalInvocationID.x;
-    if (index >= src.length()) {
-        return;
-    }
+    const uint lid = gl_LocalInvocationID.x;
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint block = gl_WorkGroupID.x;
 
-    if (timestep % 2 == 0) {
-        if (index < pow(2, timestep)) {
-            dst[index] = src[index];
-        } else {
-            uint index2 = index - power(2, timestep);
-            dst[index] = src[index] + src[index2];
+    if (mode == 0u) {
+        s_scan[lid] = gid < count ? data[gid] : 0u;
+        barrier();
+        scanShared(lid);
+        if (gid < count) {
+            data[gid] = s_scan[lid];
+        }
+        if (lid == WORKGROUP_SIZE - 1u) {
+            blockSums[block] = s_scan[lid];
+        }
+    } else if (mode == 1u) {
+        // Single workgroup: each invocation owns a contiguous chunk of blocks.
+        const uint numBlocks = (count + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE;
+        const uint chunk = (numBlocks + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE;
+        const uint first = lid * chunk;
+        const uint last = min(first + chunk, numBlocks);
+        uint chunkSum = 0u;
+        for (uint b = first; b < last; b++) {
+            chunkSum += blockSums[b];
+        }
+        s_scan[lid] = chunkSum;
+        barrier();
+        scanShared(lid);
+        // exclusive offset of this chunk, then of every block in it
+        uint running = s_scan[lid] - chunkSum;
+        for (uint b = first; b < last; b++) {
+            const uint sum = blockSums[b];
+            blockSums[b] = running;
+            running += sum;
         }
     } else {
-        if (index < pow(2, timestep)) {
-            src[index] = dst[index];
-        } else {
-            uint index2 = index - power(2, timestep);
-            src[index] = dst[index] + dst[index2];
+        if (gid < count && block > 0u) {
+            data[gid] += blockSums[block];
         }
     }
 }

@@ -28,7 +28,10 @@ What changed compared to upstream:
 1. Open the cloned directory.
 1. Open *File/Project Structure...*
 1. Click *File/Sync Project with Gradle Files*.
-1. Then, add the .ply file you want to render in the `assets/` directory (`/app/src/main/assets/`). You can have multiple scenes and can switch between them in app when running in `debug` mode.
+1. Then, add the .ply file you want to render in the `assets/` directory (`/app/src/main/assets/`). You can have multiple scenes and can switch between them in app when running in `debug` mode. Scenes are framed automatically when loaded.
+   Full captures (millions of splats) are too heavy for low-end GPUs. Shrink them first, keeping the most opaque and largest splats:
+   `python tools/downsample_ply.py scene.ply app/src/main/assets/scene_150k.ply 150000`
+   For example, Open3D's [`mipnerf360_garden_crop_table.ply`](https://github.com/isl-org/open3d_downloads/releases/download/3dgs-1/mipnerf360_garden_crop_table.ply) (773k splats) reduced to 150k runs at ~5 fps on an Adreno 610.
 1. Click *Run/Run 'app'*.
 
 ### Build modes

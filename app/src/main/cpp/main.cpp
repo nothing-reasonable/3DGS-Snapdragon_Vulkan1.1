@@ -53,27 +53,11 @@ extern "C" bool VulkanMotionEventFilter(const GameActivityMotionEvent *event) {
     float screenHeight = renderer->getWindowHeight();
     float screenWidth = renderer->getWindowWidth();
 
-    // same as GuiManager.cpp...
-    // TODO: find a way to only define this once
-    float buttonWidth = 300;
-    float buttonHeight = 70;
-
-    // top left corner of resolution button
-    float resolution_button_x = (screenWidth - buttonWidth) / 4;
-    float resolution_button_y = screenHeight - 80;
-
-    // Define a touch area for metrics toggle button
-    bool isInResolutionButtonArea =
-            (x >= resolution_button_x) && (x <= (resolution_button_x + buttonWidth)) &&
-            (y >= resolution_button_y) && (y <= (resolution_button_y + buttonHeight));
-
-    // top left corner of GUI button
-    float gui_button_x = 3*(screenWidth - buttonWidth) / 4;
-    float gui_button_y = screenHeight - 80;
-
-    bool isInGUIButtonArea =
-            (x >= gui_button_x) && (x <= (gui_button_x + buttonWidth)) &&
-            (y >= gui_button_y) && (y <= (gui_button_y + buttonHeight));
+    // Same layout as the buttons drawn by GUIManager::buildGui.
+    GUIManager::ButtonRect resolutionButton{}, sceneButton{};
+    GUIManager::bottomButtonRects(screenWidth, screenHeight, resolutionButton, sceneButton);
+    const bool isInResolutionButtonArea = resolutionButton.contains(x, y);
+    const bool isInGUIButtonArea = sceneButton.contains(x, y);
 
     // On-screen buttons react immediately on touch-down and don't start a
     // camera gesture (the following MOVE/UP events are ignored by the renderer

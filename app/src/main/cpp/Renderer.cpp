@@ -538,6 +538,26 @@ void Renderer::loadSceneToGPU() {
     LOGD("Loading scene to GPU");
     scene = std::make_shared<GSScene>(configuration.assetContent);
     scene->load(context);
+
+    // Frame the scene. The hand-tuned initial poses belong to specific scenes;
+    // for any other scene (or a pose that doesn't look at it from a sensible
+    // distance) keep the pose's orientation but move the camera so the scene
+    // center is straight ahead, 6 scene radii away (closer views of a whole
+    // scene produce several 100k splat/tile pairs, which low-end GPUs render
+    // at only a few fps).
+    {
+        const glm::vec3 center = scene->getCenter();
+        const float radius = scene->getRadius();
+        const glm::vec3 forward = glm::normalize(glm::mat3_cast(camera.rotation) * glm::vec3(0.0f, 0.0f, -1.0f));
+        const glm::vec3 toCenter = center - camera.position;
+        const float distance = glm::length(toCenter);
+        const float cosAngle = distance > 0.0f ? glm::dot(toCenter / distance, forward) : -1.0f;
+        if (cosAngle < std::cos(glm::radians(20.0f)) || distance > 12.0f * radius || distance < 1.5f * radius) {
+            camera.position = center - forward * (6.0f * radius);
+            LOGO("Framed scene: camera moved to (%f, %f, %f)", camera.position.x, camera.position.y, camera.position.z);
+        }
+    }
+
     focusPoint = scene->getCenter();
     initialSceneDistance = distanceToFocus();
 
@@ -628,7 +648,7 @@ void Renderer::createPrefixSumPipeline() {
     descriptorSet->build();
 
     prefixSumPipeline->addDescriptorSet(0, descriptorSet);
-    prefixSumPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t));
+    prefixSumPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, 2 * sizeof(uint32_t));
     try {
         prefixSumPipeline->build();
         LOGD("prefixSumPipeline built OK");
@@ -1033,6 +1053,8 @@ void Renderer::run() {
 
         if(switchScene){
             LOGD("Swapping scenes");
+            // Frames run ahead on the GPU; wait until none uses these buffers.
+            context->device->waitIdle();
             uniformBuffer.reset();
             vertexAttributeBuffer.reset();
             tileOverlapBuffer.reset();
@@ -1149,21 +1171,25 @@ void Renderer::recordFrameCommandBuffers() {
     // ---- prefix sum of the tile counts
     prefixSumPipeline->bind(cmd, 0, 0);
     writeTimestamp("prefix_sum_start", cmd);
-    const auto iters = static_cast<uint32_t>(std::ceil(std::log2(static_cast<float>(numVertices))));
-    for (uint32_t timestep = 0; timestep <= iters; timestep++) {
+    // Three-step scan in place in prefixSumPingBuffer (pong holds the block sums).
+    auto prefixStep = [&](uint32_t mode, uint32_t groups) {
+        const uint32_t constants[2] = {mode, numVertices};
         cmd->pushConstants(prefixSumPipeline->pipelineLayout.get(), vk::ShaderStageFlagBits::eCompute, 0,
-                           sizeof(uint32_t), &timestep);
-        cmd->dispatch(numGroups, 1, 1);
+                           sizeof(constants), constants);
+        cmd->dispatch(groups, 1, 1);
         globalBarrier(cmd.get(),
                       vk::PipelineStageFlagBits::eComputeShader,
                       vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
                       vk::PipelineStageFlagBits::eComputeShader,
                       vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
-    }
+    };
+    prefixStep(0, numGroups);   // scan each block of 256
+    prefixStep(1, 1);           // exclusive offsets of the blocks
+    prefixStep(2, numGroups);   // add block offsets
     writeTimestamp("prefix_sum_end", cmd);
 
-    // ---- instance count and indirect dispatch sizes, computed on the GPU.
-    // After the last (copy) step, ping and pong both hold the final sums.
+    // ---- instance count and indirect dispatch sizes, computed on the GPU
+    // from the final prefix sums in prefixSumPingBuffer.
     sortArgsPipeline->bind(cmd, 0, 0);
     const uint32_t argsConstants[3] = {numVertices, capacity, numRadixSortBlocksPerWorkgroup};
     cmd->pushConstants(sortArgsPipeline->pipelineLayout.get(), vk::ShaderStageFlagBits::eCompute, 0,
@@ -1177,7 +1203,7 @@ void Renderer::recordFrameCommandBuffers() {
                   vk::AccessFlagBits::eTransferRead);
 
     // ---- keys (tile | depth) and payloads (splat index) per instance
-    preprocessSortPipeline->bind(cmd, 0, iters % 2 == 0 ? 0 : 1);
+    preprocessSortPipeline->bind(cmd, 0, 0);   // option 0: prefix sums in the ping buffer
     writeTimestamp("preprocess_sort_start", cmd);
     const uint32_t tileX = (swapchain->swapchainExtent.width + 16 - 1) / 16;
     const uint32_t preprocessSortConstants[2] = {tileX, capacity};

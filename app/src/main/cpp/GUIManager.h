@@ -7,6 +7,20 @@
 
 class GUIManager {
 public:
+    // Screen rectangle of an on-screen button (pixels, top-left origin).
+    struct ButtonRect {
+        float x, y, width, height;
+        bool contains(float px, float py) const {
+            return px >= x && px <= x + width && py >= y && py <= y + height;
+        }
+    };
+
+    // Layout of the two bottom buttons, shared by the GUI (drawing) and the
+    // touch handler (hit testing) so they always agree. Side by side with a
+    // gap, centered, and narrower on small screens so they never overlap.
+    static void bottomButtonRects(float screenWidth, float screenHeight,
+                                  ButtonRect& resolutionButton, ButtonRect& sceneButton);
+
     GUIManager();
 
     static void init();
