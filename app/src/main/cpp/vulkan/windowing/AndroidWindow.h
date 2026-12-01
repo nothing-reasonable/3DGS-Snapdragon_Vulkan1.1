@@ -3,6 +3,8 @@
 
 #include "../Window.h"
 
+#include <functional>
+
 class AndroidWindow final : public Window {
 public:
     AndroidWindow(ANativeWindow * window, int width, int height);
@@ -20,6 +22,10 @@ public:
     std::array<bool, 7> getKeys() override;
 
 //    void mouseCapture(bool capture) override;
+
+    // Processes pending Android events; returns false when rendering must stop
+    // (window lost or app finishing). Set by the app before rendering starts.
+    static inline std::function<bool()> eventPump;
 
     bool tick() override;
 

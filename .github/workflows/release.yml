@@ -1,0 +1,82 @@
+name: Release APK
+
+# Builds the release APK and publishes it as a GitHub Release when a version
+# tag (v*) is pushed. Can also be run by hand from the Actions tab, which only
+# uploads the APK as a workflow artifact.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 29.0.14206865
+  CMAKE_VERSION: 3.31.6
+  # Sample scene bundled into the APK (scenes are not stored in the repo).
+  SCENE_URL: https://github.com/isl-org/open3d_downloads/releases/download/3dgs-1/mipnerf360_garden_crop_table.ply
+  SCENE_SPLATS: 150000
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install NDK and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}" "platforms;android-35"
+
+      - name: Build the shader embedding tool
+        working-directory: app/src/main/cpp/cmake
+        run: gcc -O2 -o embedfile embedfile.c
+
+      - name: Download and downsample the sample scene
+        run: |
+          pip install numpy
+          curl -sSL --fail -o /tmp/scene.ply "$SCENE_URL"
+          mkdir -p app/src/main/assets
+          python tools/downsample_ply.py /tmp/scene.ply app/src/main/assets/garden_table_150k.ply "$SCENE_SPLATS"
+
+      - name: Build release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --console=plain --no-daemon
+
+      - name: Name the APK
+        id: apk
+        run: |
+          name="3DGS-Vulkan1.1-${GITHUB_REF_NAME//\//-}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$name"
+          echo "path=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: ${{ steps.apk.outputs.path }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.apk.outputs.path }}
+          body: |
+            3D Gaussian Splatting viewer for Android devices with **Vulkan 1.1** (tested on a Redmi 10C, Adreno 610).
+
+            **Install:** download the APK below and open it on the phone (allow installing from this source). Signed with a debug key, for sideloading.
+
+            **Included scene:** the garden table from Open3D's sample `mipnerf360_garden_crop_table.ply` (Mip-NeRF 360), reduced to 150,000 splats with `tools/downsample_ply.py`.
+
+            **Controls:** one-finger drag rotates (flick to spin), two-finger drag moves, pinch or double tap zooms, press and hold zooms out.

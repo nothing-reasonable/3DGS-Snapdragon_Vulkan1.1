@@ -16,6 +16,7 @@
 #include <game-activity/native_app_glue/android_native_app_glue.h>
 
 #include "base_utils.h"
+#include "vulkan/windowing/AndroidWindow.h"
 
 #if BUILD_TYPE == 1
 #define IS_DEBUG_BUILD
@@ -62,7 +63,7 @@ extern "C" bool VulkanMotionEventFilter(const GameActivityMotionEvent *event) {
     // On-screen buttons react immediately on touch-down and don't start a
     // camera gesture (the following MOVE/UP events are ignored by the renderer
     // because no DOWN was queued).
-    if (action == AMOTION_EVENT_ACTION_DOWN) {
+    if (action == AMOTION_EVENT_ACTION_DOWN && renderer->isGuiEnabled()) {
         if (isInResolutionButtonArea) {
             bool currentRes = renderer->isUsingHalfResolution();
             renderer->setHalfResolution(!currentRes);
@@ -184,6 +185,23 @@ std::vector<std::string> getPlyFilesFromAssets(AAssetManager* mgr) {
     return plyFiles;
 }
 
+// Set from handleAppCmd (same thread as the render loop).
+static bool g_windowLost = false;
+
+// Processes all pending Android events without blocking.
+static void pollAndroidEvents(android_app* state, int timeoutMs) {
+    int events;
+    android_poll_source* source;
+    while (ALooper_pollOnce(timeoutMs, nullptr, &events, (void**)&source) >= 0) {
+        if (source) {
+            source->process(state, source);
+        }
+        if (timeoutMs != 0 && (state->window != nullptr || state->destroyRequested)) {
+            break;
+        }
+    }
+}
+
 int main_cpp(const char *pose_path, android_app *state) {
 
     ProfilingMode profilingMode = NONE;
@@ -233,10 +251,33 @@ int main_cpp(const char *pose_path, android_app *state) {
 //    std::vector<std::string> scene_paths = {"bonsai.ply"};
     std::vector<std::string> scene_paths = getPlyFilesFromAssets(assetManager);
     int num_scenes = scene_paths.size();
+    if (num_scenes == 0) {
+        LOGO("No .ply scene found in assets/");
+        return 0;
+    }
+
+    // Lets the render loop acknowledge lifecycle commands every frame and stop
+    // when the window goes away.
+    AndroidWindow::eventPump = [state]() {
+        pollAndroidEvents(state, 0);
+        return !g_windowLost && !state->destroyRequested && state->window != nullptr;
+    };
 
     while(true){
         android_app_set_motion_event_filter(state, NULL);
         vulkanSplatting.reset();
+
+        if (state->destroyRequested) {
+            return 0;
+        }
+        // App in the background (no window): release everything and wait until
+        // Android gives us a window again, then reload the same scene.
+        while (state->window == nullptr || g_windowLost) {
+            pollAndroidEvents(state, -1);
+            if (state->destroyRequested) {
+                return 0;
+            }
+        }
 
         LOGD("Loading .ply file %s", scene_paths[scene_path_index].c_str());
         std::string assetContent;
@@ -293,7 +334,6 @@ int main_cpp(const char *pose_path, android_app *state) {
         // auto renderer = VulkanSplatting(config);
         vulkanSplatting = std::make_unique<VulkanSplatting>(config);
         vulkanSplatting->initialize(scene_path_index);
-        scene_path_index = (scene_path_index + 1) % num_scenes;
 
         // read touch inputs
         state->motionEventFilter = VulkanMotionEventFilter;
@@ -301,6 +341,11 @@ int main_cpp(const char *pose_path, android_app *state) {
 
         vulkanSplatting->run();
 
+        // run() returns for a scene switch or because the window went away;
+        // only a scene switch moves on to the next scene.
+        if (!g_windowLost && state->window != nullptr && !state->destroyRequested) {
+            scene_path_index = (scene_path_index + 1) % num_scenes;
+        }
     }
 
     return 0;
@@ -310,9 +355,13 @@ void handleAppCmd(android_app* app, int32_t cmd) {
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
             LOGD("APP_CMD_INIT_WINDOW: Window is ready.");
+            g_windowLost = false;
             break;
         case APP_CMD_TERM_WINDOW:
-            //LOGD("APP_CMD_TERM_WINDOW: Window is destroyed.");
+            // The surface is going away (app backgrounded, screen off): the
+            // render loop stops and resources are released.
+            LOGO("Window lost, pausing rendering");
+            g_windowLost = true;
             break;
         case APP_CMD_GAINED_FOCUS:
             //LOGD("APP_CMD_GAINED_FOCUS: App gained focus.");

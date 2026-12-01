@@ -52,6 +52,9 @@ The `profiling` mode collects these pipeline stage time metrics and store it to 
 
 While the camera moves, frames render at half resolution for a higher frame rate. Zoom stops before a view becomes too expensive, which prevents GPU timeouts on low-end devices.
 
+### Releases
+Pushing a version tag (`git tag v1.0.0 && git push origin v1.0.0`) runs `.github/workflows/release.yml`. It builds the release APK with the garden-table sample scene and attaches it to a GitHub Release. The release build has no metrics overlay and no validation layers, and is signed with a debug key for sideloading.
+
 ### Toolchain (tested)
 - Gradle 9.9.1 + Android Gradle Plugin 9.5.1, running on JDK 26 (any JDK supported by Gradle 9.9 works)
 - NDK 29.0.14206865, SDK CMake 3.31.6 (`sdkmanager "cmake;3.31.6"`)

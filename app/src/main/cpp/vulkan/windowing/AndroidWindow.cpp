@@ -45,21 +45,8 @@ std::array<bool, 7> AndroidWindow::getKeys() {
 }
 
 bool AndroidWindow::tick() {
-    // Poll input events
-//    if (inputQueue) {
-//        AInputEvent *event = nullptr;
-//        while (AInputQueue_getEvent(inputQueue, &event) >= 0) {
-//            if (AInputQueue_preDispatchEvent(inputQueue, event)) {
-//                continue;
-//            }
-//
-//            int32_t handled = handleInputEvent(event);
-//            AInputQueue_finishEvent(inputQueue, event, handled);
-//        }
-//    }
-//
-//    // Check if the app should continue running
-//    return running;
-//        LOGD("TICKING");
-        return true;
+    // Called once per frame. Android lifecycle commands (pause, stop, window
+    // destroyed) must be acknowledged by this thread, otherwise Android's UI
+    // thread blocks waiting for them and the app gets an ANR.
+    return eventPump ? eventPump() : true;
 }

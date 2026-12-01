@@ -132,6 +132,8 @@ public:
 
     }
     bool isUsingGui() const {return guiManager.showMetrics;}
+    // False in release builds, where the overlay and its buttons are not drawn.
+    bool isGuiEnabled() const { return configuration.enableGui; }
 
     ~Renderer();
 

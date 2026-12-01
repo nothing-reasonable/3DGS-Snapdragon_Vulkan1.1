@@ -48,6 +48,18 @@ android {
                 }
             }
         }
+        release {
+            // Viewer build: no validation layers, no metrics overlay
+            // (BUILD_TYPE=0). Signed with the debug key so the APK from the
+            // GitHub release can be sideloaded; use a real key for a store.
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+            externalNativeBuild {
+                cmake {
+                    arguments "-DBUILD_TYPE=0"
+                }
+            }
+        }
         profiling {
             debuggable true
             minifyEnabled true
