@@ -180,9 +180,25 @@ void GSScene::load(const std::shared_ptr<VulkanContext>&context) {
     auto* verteces = static_cast<Vertex *>(vertexStagingBuffer->allocation_info.pMappedData);
     LOGD("num vertexes: %i", header.numVertices);
 
+    glm::dvec3 sum(0.0);
     for (auto i = 0; i < header.numVertices; i++) {
         readVertexInto(&plyFile, &verteces[i], dispatch, nRestPerChannel);
+        sum += glm::dvec3(verteces[i].position);
     }
+
+    // Scene extent, used to scale camera movement. RMS distance is robust to a
+    // few far-away floaters, unlike the bounding box.
+    if (header.numVertices > 0) {
+        center = glm::vec3(sum / static_cast<double>(header.numVertices));
+        double sq = 0.0;
+        for (auto i = 0; i < header.numVertices; i++) {
+            glm::dvec3 d = glm::dvec3(verteces[i].position) - glm::dvec3(center);
+            sq += glm::dot(d, d);
+        }
+        radius = static_cast<float>(std::sqrt(sq / static_cast<double>(header.numVertices)));
+        if (!(radius > 1e-6f)) radius = 1.0f;
+    }
+    LOGO("Scene center (%f, %f, %f), radius %f", center.x, center.y, center.z, radius);
 
     vertexBuffer = createBuffer(context, header.numVertices * sizeof(Vertex));
     vertexBuffer->uploadFrom(vertexStagingBuffer);

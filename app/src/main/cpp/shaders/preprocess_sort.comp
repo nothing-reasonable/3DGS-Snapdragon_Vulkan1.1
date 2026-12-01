@@ -2,10 +2,11 @@
 #extension GL_GOOGLE_include_directive : enable
 #include "./common.glsl"
 
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
-#extension GL_EXT_shader_explicit_arithmetic_types: enable
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
-// maybe VK_KHR_shader_float16_int8 extension?
+// Vulkan 1.1 port: keys are packed into a single 32-bit uint using plain 32-bit
+// integer math, so neither shaderInt64 nor shaderInt16 is required.
+//   key = (tileIndex & 0xFFFF) << 16 | (floatBitsToUint(depth) >> 16)
+// depth is always > 0 here (preprocess culls p_view.z <= near_plane > 0), so the upper 16
+// bits of its IEEE-754 representation sort in the same order as the float.
 
 layout (std430, set = 0, binding = 0) buffer Vertices {
     VertexAttribute attr[];
@@ -26,6 +27,7 @@ layout (std430, set = 0, binding = 3) buffer OutPayloads {
 layout( push_constant ) uniform Constants
 {
     uint tileX;
+    uint capacity;   // elements the key/payload buffers can hold
 };
 
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -47,19 +49,16 @@ void main() {
     for (uint i = attr[index].aabb.x; i < attr[index].aabb.z; i++) {
         for (uint j = attr[index].aabb.y; j < attr[index].aabb.w; j++) {
             uint tileIndex = i + j * tileX;
-            uint16_t tileIndexTrunc = uint16_t(tileIndex);
-            
-            // Get the original depth value
-            float depthValue = attr[index].depth;
-            
-            uint depthBits = floatBitsToUint(depthValue);
-            
-            uint16_t depthKeys = uint16_t(depthBits >> 16); 
-            
-            uint k = (uint(tileIndexTrunc) << 16) | uint(depthKeys);
+            uint depthKey = floatBitsToUint(attr[index].depth) >> 16;
+            uint k = ((tileIndex & 0xFFFFu) << 16) | depthKey;
 
-            keys[ind] = k;
-            payloads[ind] = index;
+            // The instance count is only known on the GPU now; if it exceeds
+            // the buffers this frame, drop the overflow (the CPU grows the
+            // buffers for the next frames).
+            if (ind < capacity) {
+                keys[ind] = k;
+                payloads[ind] = index;
+            }
             ind++;
         }
     }

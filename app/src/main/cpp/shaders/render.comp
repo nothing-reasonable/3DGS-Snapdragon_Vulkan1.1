@@ -2,20 +2,23 @@
 #extension GL_GOOGLE_include_directive : enable
 #include "./common.glsl"
 
-// #extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
-// Using full-precision floats for better quality
-// #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+// Tile renderer: one 16x16 workgroup per screen tile.
+//
+// All invocations of a tile walk the same depth-sorted splat list, so the
+// splats are fetched cooperatively in batches of 256 into shared memory (one
+// global load per splat per tile instead of one per pixel), like the original
+// 3DGS CUDA rasterizer. The tile stops early once every pixel is saturated.
 
-layout (std430, set = 0, binding = 0) buffer Vertices {
+layout (std430, set = 0, binding = 0) readonly buffer Vertices {
     VertexAttribute attr[];
 };
 
-layout (std430, set = 0, binding = 1) buffer Boundaries {
+layout (std430, set = 0, binding = 1) readonly buffer Boundaries {
     uint boundaries[];
 };
 
 // This is sortVBufferEven
-layout (std430, set = 0, binding = 2) buffer SortedVertices {
+layout (std430, set = 0, binding = 2) readonly buffer SortedVertices {
     uint sorted_vertices[];
 };
 
@@ -30,102 +33,144 @@ layout( push_constant ) uniform Constants
 
 layout (local_size_x = TILE_WIDTH, local_size_y = TILE_HEIGHT, local_size_z = 1) in;
 
-// Function to render a pixel and return its color
-vec3 renderPixel(uvec2 pixel_coords) {
-    uint tiles_width = ((width + TILE_WIDTH - 1) / TILE_WIDTH);
-    uint tileX = pixel_coords.x / TILE_WIDTH;
-    uint tileY = pixel_coords.y / TILE_WIDTH;
-    
-    uint start = boundaries[(tileX + tileY * tiles_width) * 2];
-    uint end = boundaries[(tileX + tileY * tiles_width) * 2 + 1];
+#define WORKGROUP_SIZE (TILE_WIDTH * TILE_HEIGHT)
+// Splats per shared-memory batch. Kept small so the shared memory per tile is
+// ~3 KB and several tiles can be resident per shader core at once; with 256
+// (~11 KB of the 16 KB on Adreno 610) only one tile fits and the GPU can not
+// hide memory latency.
+#define BATCH_SIZE 64u
 
-    float T = 1.0f;
-    vec3 c = vec3(0.0f);
-
-//    uint threshold = 10000;
-//    uint new_end = (end - start > threshold) ? start + threshold : end;
-
-    for (uint i = start; i < end; i++) {
-        uint vertex_key = sorted_vertices[i];
-        vec2 uv = attr[vertex_key].uv;
-        vec2 distance = uv - vec2(pixel_coords);
-        vec4 co = attr[vertex_key].conic_opacity;
-        float power = -0.5f * (co.x * distance.x * distance.x + co.z * distance.y * distance.y) - co.y * distance.x * distance.y;
-
-        if (power > 0.0f) {
-            continue;
-        }
-        // Improved precision for alpha calculation
-        float alpha = min(0.99f, co.w * exp(power));
-        
-        // More precise alpha threshold for better quality
-        if (alpha < 0.5f / 255.0f) {
-            continue;
-        }
-
-        float test_T = T * (1.0f - alpha);
-        // More precise early termination threshold
-        if (test_T < 0.00005f) {
-            c += attr[vertex_key].color_radii.xyz * alpha * T;
-            break;
-        }
-
-        c += attr[vertex_key].color_radii.xyz * alpha * T;
-        T = test_T;
-        
-        // Early termination when 99.95% opaque (improved threshold)
-        if (T < 0.0005f) {
-            break;
-        }
-    }
-    
-    return c;
-}
+// ~3 KB of shared memory per tile
+shared vec4 s_conic_opacity[BATCH_SIZE];
+shared vec2 s_uv[BATCH_SIZE];
+shared vec3 s_color[BATCH_SIZE];
+// Per splat: the exponent below which its alpha is < 0.5/255 anyway, i.e.
+// log(0.5/255 / opacity). Lets the loop skip exp() in the Gaussian's tail.
+shared float s_min_power[BATCH_SIZE];
+// Per splat: half-size of a screen-space box around its center that contains
+// every pixel it can visibly affect (1.2 x the 3-sigma radius from preprocess,
+// which covers the opacity-dependent cutoff of up to ~3.5 sigma).
+shared float s_extent[BATCH_SIZE];
+shared uint s_done;   // number of invocations that need no more splats
 
 void main() {
-    uint tileX = gl_WorkGroupID.x;
-    uint tileY = gl_WorkGroupID.y;
-    uint localX = gl_LocalInvocationID.x;
-    uint localY = gl_LocalInvocationID.y;
+    const uint tileX = gl_WorkGroupID.x;
+    const uint tileY = gl_WorkGroupID.y;
+    const uint localX = gl_LocalInvocationID.x;
+    const uint localY = gl_LocalInvocationID.y;
+    const uint lid = gl_LocalInvocationIndex;
 
-    // Calculate current UV coordinates
-    uvec2 curr_uv = uvec2(tileX * TILE_WIDTH + localX, tileY * TILE_HEIGHT + localY);
-    
-    // Exit if out of bounds
-    if (curr_uv.x >= width || curr_uv.y >= height) {
-        return;
+    const uint tilesWidth = (width + TILE_WIDTH - 1) / TILE_WIDTH;
+    const uint tile = tileX + tileY * tilesWidth;
+    const uint start = boundaries[tile * 2];
+    const uint end = boundaries[tile * 2 + 1];
+
+    const uvec2 tileOrigin = uvec2(tileX * TILE_WIDTH, tileY * TILE_HEIGHT);
+    // Half resolution: one pixel per 2x2 block is shaded and written to the
+    // whole block. The 64 shaded pixels of a tile go to invocations 0..63, so
+    // whole hardware waves (64 wide on Adreno) do the shading and the other
+    // waves only help loading; spreading them out would keep every wave busy.
+    const bool halfRes = useHalfResolution == 1u;
+    uvec2 pixel;
+    bool inside;
+    if (halfRes) {
+        const uint halfTile = TILE_WIDTH / 2u;
+        pixel = tileOrigin + 2u * uvec2(lid % halfTile, lid / halfTile);
+        inside = lid < halfTile * (TILE_HEIGHT / 2u);
+    } else {
+        pixel = tileOrigin + uvec2(localX, localY);
+        inside = true;
+    }
+    inside = inside && pixel.x < width && pixel.y < height;
+
+    if (lid == 0u) {
+        s_done = 0u;
+    }
+    barrier();
+    if (!inside) {
+        atomicAdd(s_done, 1u);
     }
 
-    if (useHalfResolution == 1) {
-        // In half-resolution mode, each thread handles a 2x2 block of pixels in the output
-        // We multiply by 2 because our dispatch is half size
-        uvec2 fullResUV = curr_uv * 2;
-        
-        // CRITICAL: We need to scale the coordinates correctly to match the full-res view
-        // This prevents the "zoomed in" appearance by correctly mapping to the original space
-        vec3 color = renderPixel(fullResUV);
-        
-        // Write to the 2x2 block (carefully handling edges)
-        // Top-left pixel
-        imageStore(output_image, ivec2(fullResUV), vec4(color, 1.0f));
-        
-        // Top-right pixel (if in bounds)
-        if (fullResUV.x + 1 < width) {
-            imageStore(output_image, ivec2(fullResUV.x + 1, fullResUV.y), vec4(color, 1.0f));
+    const vec2 p = vec2(pixel);
+    float T = 1.0f;
+    vec3 c = vec3(0.0f);
+    bool done = !inside;
+
+    // The loop condition only depends on workgroup-uniform values (start, end,
+    // and s_done read after a barrier), so the barriers are in uniform control
+    // flow.
+    for (uint batchStart = start; batchStart < end; batchStart += BATCH_SIZE) {
+        barrier();   // previous batch fully consumed; s_done up to date
+        if (s_done == WORKGROUP_SIZE) {
+            break;
         }
-        
-        // Bottom-left pixel (if in bounds)
-        if (fullResUV.y + 1 < height) {
-            imageStore(output_image, ivec2(fullResUV.x, fullResUV.y + 1), vec4(color, 1.0f));
+
+        const uint index = batchStart + lid;
+        if (lid < BATCH_SIZE && index < end) {
+            const uint key = sorted_vertices[index];
+            const vec4 co = attr[key].conic_opacity;
+            s_conic_opacity[lid] = co;
+            s_min_power[lid] = co.w > 0.0f ? log((0.5f / 255.0f) / co.w) : 1.0f;
+            s_uv[lid] = attr[key].uv;
+            const vec4 colorRadius = attr[key].color_radii;
+            s_color[lid] = colorRadius.xyz;
+            s_extent[lid] = 1.2f * colorRadius.w;
         }
-        
-        // Bottom-right pixel (if in bounds)
-        if (fullResUV.x + 1 < width && fullResUV.y + 1 < height) {
-            imageStore(output_image, ivec2(fullResUV.x + 1, fullResUV.y + 1), vec4(color, 1.0f));
+        barrier();
+
+        if (!done) {
+            const uint count = min(BATCH_SIZE, end - batchStart);
+            for (uint j = 0u; j < count; j++) {
+                const vec2 d = s_uv[j] - p;
+                // Cheap box test first: small splats only touch a few rows of
+                // the tile, so whole waves skip them without any math.
+                if (max(abs(d.x), abs(d.y)) > s_extent[j]) {
+                    continue;
+                }
+                const vec4 co = s_conic_opacity[j];
+                const float power = -0.5f * (co.x * d.x * d.x + co.z * d.y * d.y) - co.y * d.x * d.y;
+                // power > 0: numerical outlier; power < min_power: the alpha
+                // would be below 0.5/255 and skipped below anyway.
+                if (power > 0.0f || power < s_min_power[j]) {
+                    continue;
+                }
+                const float alpha = min(0.99f, co.w * exp(power));
+                if (alpha < 0.5f / 255.0f) {
+                    continue;
+                }
+                const float testT = T * (1.0f - alpha);
+                if (testT < 0.00005f) {
+                    c += s_color[j] * alpha * T;
+                    done = true;
+                    break;
+                }
+                c += s_color[j] * alpha * T;
+                T = testT;
+                if (T < 0.0005f) {
+                    done = true;
+                    break;
+                }
+            }
+            if (done) {
+                atomicAdd(s_done, 1u);
+            }
         }
-    } else {
-        // Full resolution rendering
-        vec3 color = renderPixel(curr_uv);
-        imageStore(output_image, ivec2(curr_uv), vec4(color, 1.0f));
+    }
+
+    if (!inside) {
+        return;
+    }
+    const vec4 color = vec4(c, 1.0f);
+    imageStore(output_image, ivec2(pixel), color);
+    if (halfRes) {
+        if (pixel.x + 1u < width) {
+            imageStore(output_image, ivec2(pixel.x + 1u, pixel.y), color);
+        }
+        if (pixel.y + 1u < height) {
+            imageStore(output_image, ivec2(pixel.x, pixel.y + 1u), color);
+        }
+        if (pixel.x + 1u < width && pixel.y + 1u < height) {
+            imageStore(output_image, ivec2(pixel.x + 1u, pixel.y + 1u), color);
+        }
     }
 }

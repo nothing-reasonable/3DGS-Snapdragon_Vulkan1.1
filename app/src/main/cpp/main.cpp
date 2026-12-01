@@ -75,61 +75,45 @@ extern "C" bool VulkanMotionEventFilter(const GameActivityMotionEvent *event) {
             (x >= gui_button_x) && (x <= (gui_button_x + buttonWidth)) &&
             (y >= gui_button_y) && (y <= (gui_button_y + buttonHeight));
 
-    using namespace std::chrono;
+    // On-screen buttons react immediately on touch-down and don't start a
+    // camera gesture (the following MOVE/UP events are ignored by the renderer
+    // because no DOWN was queued).
+    if (action == AMOTION_EVENT_ACTION_DOWN) {
+        if (isInResolutionButtonArea) {
+            bool currentRes = renderer->isUsingHalfResolution();
+            renderer->setHalfResolution(!currentRes);
+            LOGD("Resolution changed to: %s", !currentRes ? "HALF" : "FULL");
+            return true;
+        }
+        if (isInGUIButtonArea) {
+            bool currentGui = renderer->isUsingGui();
+            renderer->setGui(!currentGui);
+            return true;
+        }
+    }
+
+    // This runs on the Android UI thread. Don't touch camera state here; queue
+    // the event for the render thread (see Renderer::handleInput).
     switch (action) {
-        case AMOTION_EVENT_ACTION_DOWN: {
-            renderer->isTouching = true;
-            renderer->initialTouchX = x;
-            renderer->initialTouchY = y;
-            renderer->lastX = x;
-            renderer->lastY = y;
-            renderer->lastDownTime = steady_clock::now();   // Record the time when finger touches down.
-
-             // Check for double tap: if the time since last tap is less than 300ms, set the zoomInRequested flag.
-            auto now = steady_clock::now();
-            auto dt = duration_cast<milliseconds>(now - renderer->lastTapTime).count();
-            if (dt < 300) {
-                renderer->doubleTap = true;
-            } else {
-                renderer->doubleTap = false;
+        case AMOTION_EVENT_ACTION_DOWN:
+        case AMOTION_EVENT_ACTION_MOVE:
+        case AMOTION_EVENT_ACTION_UP:
+        case AMOTION_EVENT_ACTION_CANCEL:
+        case AMOTION_EVENT_ACTION_POINTER_DOWN:
+        case AMOTION_EVENT_ACTION_POINTER_UP: {
+            Renderer::TouchEvent touch;
+            touch.action = action;
+            touch.pointerCount = event->pointerCount;
+            touch.x0 = x;
+            touch.y0 = y;
+            if (event->pointerCount >= 2) {
+                touch.x1 = GameActivityPointerAxes_getX(&event->pointers[1]);
+                touch.y1 = GameActivityPointerAxes_getY(&event->pointers[1]);
             }
-            renderer->lastTapTime = now;
-
-            // Check if tapped in the resolution toggle area (bottom part of screen)
-            if (isInResolutionButtonArea) {
-                // Toggle resolution
-                bool currentRes = renderer->isUsingHalfResolution();
-                renderer->setHalfResolution(!currentRes);
-
-                // Log the change
-                LOGD("Resolution changed to: %s", !currentRes ? "HALF" : "FULL");
-                return true;
-            }
-
-            if (isInGUIButtonArea) {
-                // Toggle resolution
-                bool currentGui = renderer->isUsingGui();
-                renderer->setGui(!currentGui);
-                return true;
-            }
+            touch.time = std::chrono::steady_clock::now();
+            renderer->pushTouchEvent(touch);
             break;
         }
-        case AMOTION_EVENT_ACTION_MOVE:
-            if (renderer->isTouching) {
-                renderer->touchDeltaX = (x - renderer->lastX);
-                renderer->touchDeltaY = (y - renderer->lastY);
-                renderer->lastX = x;
-                renderer->lastY = y;
-            }
-            break;
-        case AMOTION_EVENT_ACTION_UP:
-            renderer->isTouching = false;
-            renderer->holdTap = false;
-            break;
-        case AMOTION_EVENT_ACTION_CANCEL:
-            renderer->isTouching = false;
-            renderer->holdTap = false;
-            break;
         default:
             break;
     }
@@ -224,7 +208,9 @@ int main_cpp(const char *pose_path, android_app *state) {
 
 #if defined(IS_DEBUG_BUILD)
     profilingMode = NONE;
-    noGuiFlag = true;
+    // ImGui now renders through a VkRenderPass (no VK_KHR_dynamic_rendering),
+    // so the debug GUI works on Vulkan 1.1 devices again.
+    noGuiFlag = false;
 
     // for testing and debugging
     useValidationLayers = true;
@@ -369,7 +355,9 @@ void android_main(struct android_app *state) {
         android_poll_source* source;
 
         // Poll and process events
-        if (ALooper_pollAll(-1, nullptr, &events, (void**)&source) >= 0) {
+        // ALooper_pollAll is unavailable in recent NDKs (r27+); pollOnce in a
+        // loop is the documented replacement.
+        if (ALooper_pollOnce(-1, nullptr, &events, (void**)&source) >= 0) {
             if (source) {
                 source->process(state, source);
             }

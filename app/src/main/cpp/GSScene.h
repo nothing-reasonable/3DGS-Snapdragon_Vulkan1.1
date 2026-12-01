@@ -35,6 +35,11 @@ public:
         return header.numVertices;
     }
 
+    // Centroid of all splats and RMS distance of the splats from it. Used to
+    // scale camera movement (zoom) to the size of the scene.
+    glm::vec3 getCenter() const { return center; }
+    float getRadius() const { return radius; }
+
     struct Vertex {
         glm::vec4 position;
         glm::vec4 scale_opacity;
@@ -51,6 +56,9 @@ public:
     std::shared_ptr<Buffer> vertexBuffer;
     std::shared_ptr<Buffer> cov3DBuffer;
 private:
+    glm::vec3 center{0.0f};
+    float radius = 1.0f;
+
     std::string assetContent;
     std::string poseContent;
     PlyHeader header;

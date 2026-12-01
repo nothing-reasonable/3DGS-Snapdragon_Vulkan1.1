@@ -19,6 +19,7 @@ layout (std140, set = 1, binding = 0) uniform Params {
     uint height;
     float tan_fovx;
     float tan_fovy;
+    float near_plane;
 };
 
 layout (std430, set = 1, binding = 1) buffer VertexAttributes {
@@ -132,7 +133,7 @@ void main() {
     vec3 ndc = vec3(p_hom.xyz * p_w);
 
     vec4 p_view = view_mat * vertices[index].position;
-    if (p_view.z <= 0.2f) {
+    if (p_view.z <= near_plane) {
         return;
     }
 

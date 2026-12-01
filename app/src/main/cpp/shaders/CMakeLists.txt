@@ -6,7 +6,7 @@ project(shaders)
 #set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 #add_executable(embedfile ${CMAKE_SOURCE_DIR}/cmake/embedfile.c)
 
-file(GLOB_RECURSE GLSL_SOURCE_FILES
+file(GLOB_RECURSE GLSL_SOURCE_FILES CONFIGURE_DEPENDS
         "*.frag"
         "*.vert"
         "*.comp"
@@ -42,6 +42,13 @@ add_custom_command(
         DEPENDS ${GLSL_SOURCE_FILES}
 )
 
+# Vulkan 1.1 target (SPIR-V 1.3). glslc and glslangValidator spell it differently.
+if (SHADER_COMPILER_IS_GLSLC)
+    set(SHADER_COMPILE_COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} "--target-env=vulkan1.1")
+else ()
+    set(SHADER_COMPILE_COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} "--target-env" "vulkan1.1" -V)
+endif ()
+
 foreach (GLSL ${GLSL_SOURCE_FILES})
     get_filename_component(FILE_NAME ${GLSL} NAME_WE)
     string(TOUPPER ${FILE_NAME} FILE_NAME_UPPER)
@@ -52,8 +59,8 @@ foreach (GLSL ${GLSL_SOURCE_FILES})
     add_custom_command(
             OUTPUT ${SPIRV}
             COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders/"
-            COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} "--target-env" "vulkan1.1" -V ${GLSL} -o ${SPIRV} ${GLSLC_DEFINE}
-            DEPENDS ${GLSL})
+            COMMAND ${SHADER_COMPILE_COMMAND} ${GLSL} -o ${SPIRV} ${GLSLC_DEFINE}
+            DEPENDS ${GLSL} ${CMAKE_CURRENT_SOURCE_DIR}/common.glsl)
     list(APPEND SPIRV_BINARY_FILES ${SPIRV})
 
     if(WIN32)

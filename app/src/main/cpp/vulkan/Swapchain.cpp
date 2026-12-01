@@ -21,15 +21,42 @@ void Swapchain::createSwapchain() {
 
     auto [width, height] = window->getFramebufferSize();
 
-    surfaceFormat = formats[0];
-    for (const auto& availableFormat: formats) {
-        if (availableFormat.format == vk::Format::eB8G8R8A8Unorm &&
-            availableFormat.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear) {
-            surfaceFormat = availableFormat;
-            break;
+    // render.comp writes straight into the swapchain image, so the surface must
+    // allow STORAGE usage and the format must support storage images. sRGB
+    // formats generally don't, which is why only UNORM formats are considered.
+    if (!(capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eStorage)) {
+        throw std::runtime_error("Surface does not support STORAGE usage for swapchain images");
+    }
+    auto supportsStorage = [&](vk::Format format) {
+        auto props = physicalDevice.getFormatProperties(format);
+        return static_cast<bool>(props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage);
+    };
+    bool found = false;
+    for (auto preferred: {vk::Format::eB8G8R8A8Unorm, vk::Format::eR8G8B8A8Unorm}) {
+        for (const auto& availableFormat: formats) {
+            if (availableFormat.format == preferred &&
+                availableFormat.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear &&
+                supportsStorage(availableFormat.format)) {
+                surfaceFormat = availableFormat;
+                found = true;
+                break;
+            }
+        }
+        if (found) break;
+    }
+    if (!found) {
+        for (const auto& availableFormat: formats) {
+            if (supportsStorage(availableFormat.format)) {
+                surfaceFormat = availableFormat;
+                found = true;
+                break;
+            }
         }
     }
-    LOGD("Surface format: {}", string_VkFormat(static_cast<VkFormat>(surfaceFormat.format)));
+    if (!found) {
+        throw std::runtime_error("No swapchain surface format supports storage images");
+    }
+    LOGO("Surface format: %s", string_VkFormat(static_cast<VkFormat>(surfaceFormat.format)));
 
     presentMode = vk::PresentModeKHR::eFifo;
     for (const auto& availablePresentMode: presentModes) {
@@ -43,7 +70,7 @@ void Swapchain::createSwapchain() {
             break;
         }
     }
-    LOGD("Present mode: {}", string_VkPresentModeKHR(static_cast<VkPresentModeKHR>(presentMode)));
+    LOGO("Present mode: %s", string_VkPresentModeKHR(static_cast<VkPresentModeKHR>(presentMode)));
 
     auto extent = capabilities.currentExtent;
     if (capabilities.currentExtent.width == UINT32_MAX || capabilities.currentExtent.width == 0) {
@@ -51,7 +78,7 @@ void Swapchain::createSwapchain() {
         extent.height = std::clamp(height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height);
     }
 
-    LOGD("Swapchain extent range: {}x{} - {}x{}", capabilities.minImageExtent.width, capabilities.minImageExtent.height,
+    LOGD("Swapchain extent range: %ux%u - %ux%u", capabilities.minImageExtent.width, capabilities.minImageExtent.height,
                   capabilities.maxImageExtent.width, capabilities.maxImageExtent.height);
 
 //    imageCount = capabilities.minImageCount + 1;
@@ -74,10 +101,13 @@ void Swapchain::createSwapchain() {
     createInfo.imageUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage;
 
     std::vector<uint32_t> uniqueQueueFamilies;
+    // context->queues is keyed by queue *type*; the sharing list needs the
+    // actual queue family indices.
     for (auto& queue: context->queues) {
-        if (std::find(uniqueQueueFamilies.begin(), uniqueQueueFamilies.end(), queue.first) ==
+        uint32_t family = queue.second.queueFamily;
+        if (std::find(uniqueQueueFamilies.begin(), uniqueQueueFamilies.end(), family) ==
             uniqueQueueFamilies.end()) {
-            uniqueQueueFamilies.push_back(queue.first);
+            uniqueQueueFamilies.push_back(family);
         }
     }
 
@@ -90,11 +120,20 @@ void Swapchain::createSwapchain() {
     }
 
     createInfo.preTransform = capabilities.currentTransform;
+    // Android surfaces often only advertise INHERIT (e.g. Adreno 610). Requesting
+    // an unsupported mode is invalid usage and can leave the layer invisible.
     createInfo.compositeAlpha = vk::CompositeAlphaFlagBitsKHR::eOpaque;
+    for (auto mode: {vk::CompositeAlphaFlagBitsKHR::eOpaque, vk::CompositeAlphaFlagBitsKHR::eInherit,
+                     vk::CompositeAlphaFlagBitsKHR::ePreMultiplied, vk::CompositeAlphaFlagBitsKHR::ePostMultiplied}) {
+        if (capabilities.supportedCompositeAlpha & mode) {
+            createInfo.compositeAlpha = mode;
+            break;
+        }
+    }
     createInfo.presentMode = presentMode;
     createInfo.clipped = VK_TRUE;
 
-    LOGD("Swapchain extent: {}x{}. Preferred extent: {}x{}", extent.width, extent.height, width, height);
+    LOGO("Swapchain extent: %ux%u. Preferred extent: %ux%u", extent.width, extent.height, width, height);
     swapchainExtent = extent;
     swapchainFormat = surfaceFormat.format;
 

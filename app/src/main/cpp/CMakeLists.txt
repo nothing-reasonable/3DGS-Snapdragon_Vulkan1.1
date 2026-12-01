@@ -50,10 +50,20 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_program(GLSLANG_VALIDATOR_EXECUTABLE glslangValidator HINTS ENV VULKAN_SDK PATH_SUFFIXES bin)
 
-if (NOT GLSLANG_VALIDATOR_EXECUTABLE)
-    message(FATAL_ERROR "glslangValidator not found. Please ensure it is installed and VULKAN_SDK is set.")
-else()
+# Shader compiler: glslangValidator from the Vulkan SDK if available, otherwise
+# glslc that ships with every NDK (<ndk>/shader-tools/<host>/glslc).
+set(SHADER_COMPILER_IS_GLSLC OFF)
+if (GLSLANG_VALIDATOR_EXECUTABLE)
     message(STATUS "glslangValidator found at: ${GLSLANG_VALIDATOR_EXECUTABLE}")
+else()
+    file(GLOB NDK_SHADER_TOOLS_DIRS "${CMAKE_ANDROID_NDK}/shader-tools/*" "${ANDROID_NDK}/shader-tools/*")
+    find_program(GLSLC_EXECUTABLE glslc HINTS ${NDK_SHADER_TOOLS_DIRS} ENV VULKAN_SDK PATH_SUFFIXES bin)
+    if (NOT GLSLC_EXECUTABLE)
+        message(FATAL_ERROR "Neither glslangValidator (Vulkan SDK) nor the NDK's glslc was found.")
+    endif()
+    message(STATUS "glslangValidator not found, using glslc: ${GLSLC_EXECUTABLE}")
+    set(GLSLANG_VALIDATOR_EXECUTABLE ${GLSLC_EXECUTABLE})
+    set(SHADER_COMPILER_IS_GLSLC ON)
 endif()
 
 # Set this for the shaders cmake

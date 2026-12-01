@@ -76,7 +76,10 @@ public:
 
     void createQueryPool();
 
-    void createLogicalDevice(vk::PhysicalDeviceFeatures deviceFeatures, vk::PhysicalDeviceVulkan11Features deviceFeatures11, vk::PhysicalDeviceVulkan12Features deviceFeatures12);
+    // Vulkan 1.1 port: only core VkPhysicalDeviceFeatures are used. The
+    // VkPhysicalDeviceVulkan11Features/Vulkan12Features structs are Vulkan 1.2
+    // structures and must not be chained on a 1.1 device.
+    void createLogicalDevice(vk::PhysicalDeviceFeatures deviceFeatures);
 
     void createDescriptorPool(uint8_t framesInFlight);
 
@@ -95,7 +98,7 @@ public:
 
     vk::UniqueDescriptorPool descriptorPool;
     vk::UniqueQueryPool queryPool;
-    int queryPoolMax = 30;
+    int queryPoolMax = 32;   // 2 frames in flight x Renderer::QUERIES_PER_FRAME
     int queryPoolCount = 26;
 
     bool validationLayersEnabled;

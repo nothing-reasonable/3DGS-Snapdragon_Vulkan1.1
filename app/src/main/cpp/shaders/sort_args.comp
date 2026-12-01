@@ -1,0 +1,49 @@
+#version 450
+
+// Computes the per-frame instance count on the GPU and the indirect dispatch
+// sizes of the passes that depend on it (radix sort, tile boundaries). This
+// way the CPU never has to read the count back in the middle of a frame, and
+// frames can be recorded and submitted back to back.
+
+layout (std430, set = 0, binding = 0) readonly buffer PrefixSum {
+    uint prefixSum[];   // inclusive prefix sum of tiles touched per splat
+};
+
+layout (std430, set = 0, binding = 1) writeonly buffer Args {
+    uint numInstances;        // clamped to the sort buffer capacity
+    uint numSortWorkgroups;   // workgroups of hist.comp / sort.comp
+    uint requestedInstances;  // unclamped; the CPU grows the buffers if > capacity
+    uint pad0;
+    uint sortDispatch[3];     // VkDispatchIndirectCommand at byte offset 16
+    uint pad1;
+    uint tileDispatch[3];     // VkDispatchIndirectCommand at byte offset 32
+    uint pad2;
+};
+
+layout (push_constant) uniform Constants {
+    uint numVertices;
+    uint capacity;                // elements the sort buffers can hold
+    uint blocksPerWorkgroup;      // radix sort blocks of 256 per workgroup
+};
+
+layout (local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint total = numVertices == 0u ? 0u : prefixSum[numVertices - 1u];
+    const uint n = min(total, capacity);
+    const uint blocks = (n + blocksPerWorkgroup - 1u) / blocksPerWorkgroup;
+    const uint sortGroups = (blocks + 255u) / 256u;
+
+    numInstances = n;
+    numSortWorkgroups = sortGroups;
+    requestedInstances = total;
+    pad0 = 0u;
+    sortDispatch[0] = sortGroups;
+    sortDispatch[1] = 1u;
+    sortDispatch[2] = 1u;
+    pad1 = 0u;
+    tileDispatch[0] = (n + 255u) / 256u;
+    tileDispatch[1] = 1u;
+    tileDispatch[2] = 1u;
+    pad2 = 0u;
+}

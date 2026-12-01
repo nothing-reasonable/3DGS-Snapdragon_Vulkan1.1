@@ -15,6 +15,5 @@
 .cxx
 local.properties
 /app/src/main/cpp/cmake/embedfile
-/app/build.gradle
 *.ply
 .idea/

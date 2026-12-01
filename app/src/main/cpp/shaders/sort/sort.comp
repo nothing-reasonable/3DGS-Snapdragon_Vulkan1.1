@@ -33,33 +33,26 @@
 
 #version 450
 
-// for debugging
+#ifdef DEBUG
 #extension GL_EXT_debug_printf: enable
+#endif
 
 #extension GL_GOOGLE_include_directive: enable
-#extension GL_KHR_shader_subgroup_basic: enable
-#extension GL_KHR_shader_subgroup_arithmetic: enable
-#extension GL_KHR_shader_subgroup_ballot: enable
-#extension GL_KHR_shader_subgroup_shuffle : enable
-// #extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
-// #ifndef APPLE
-// #extension GL_EXT_shader_atomic_int64 : enable
-// #endif
 
-#define WORKGROUP_SIZE 256// assert WORKGROUP_SIZE >= RADIX_SORT_BINS
+// Vulkan 1.1 port: this shader intentionally uses no subgroup operations and no
+// 64-bit types. Many Vulkan 1.1 drivers (e.g. Adreno 6xx) do not expose subgroup
+// arithmetic in compute shaders, and the subgroup size varies between vendors
+// (32/64/128), so the cross-bin prefix sum is done with a shared-memory scan.
+
+#define WORKGROUP_SIZE 256// assert WORKGROUP_SIZE == RADIX_SORT_BINS
 #define RADIX_SORT_BINS 256U
-#define SUBGROUP_SIZE 64 // 32 NVIDIA; 64 AMD
 
 #define BITS 32
-
-// we don't have access to int64 shader feature, but we do have shader16
 
 layout (local_size_x = WORKGROUP_SIZE) in;
 
 layout (push_constant, std430) uniform PushConstants {
-    uint g_num_elements;
     uint g_shift;
-    uint g_num_workgroups;
     uint g_num_blocks_per_workgroup;
 };
 
@@ -84,7 +77,12 @@ layout (std430, set = 0, binding = 4) buffer histograms {
     uint g_histograms[];// |g_histograms| = RADIX_SORT_BINS * #WORKGROUPS = RADIX_SORT_BINS * g_num_workgroups
 };
 
-shared uint[RADIX_SORT_BINS / SUBGROUP_SIZE] sums;// subgroup reductions
+// Written by sort_args.comp: instance count and workgroup count of this frame.
+layout (std430, set = 0, binding = 5) readonly buffer SortArgs {
+    uint g_num_elements;
+    uint g_num_workgroups;
+};
+
 shared uint[RADIX_SORT_BINS] global_offsets;// global exclusive scan (prefix sum)
 
 struct BinFlags {
@@ -99,36 +97,30 @@ void main() {
     uint gID = gl_GlobalInvocationID.x;
     uint lID = gl_LocalInvocationID.x;
     uint wID = gl_WorkGroupID.x;
-    uint sID = gl_SubgroupID;
-    uint lsID = gl_SubgroupInvocationID;
 
+    // Every invocation owns exactly one bin (WORKGROUP_SIZE == RADIX_SORT_BINS).
+    // local_histogram: number of elements with this bin in all preceding workgroups.
+    // histogram_count: number of elements with this bin in all workgroups.
     uint local_histogram = 0;
-    uint prefix_sum = 0;
     uint histogram_count = 0;
-
-    if (lID < RADIX_SORT_BINS) {
-        uint count = 0;
-        for (uint j = 0; j < g_num_workgroups; j++) {
-            const uint t = g_histograms[RADIX_SORT_BINS * j + lID];
-            local_histogram = (j == wID) ? count : local_histogram;
-            count += t;
-        }
-        histogram_count = count;
-        const uint sum = subgroupAdd(histogram_count);
-        prefix_sum = subgroupExclusiveAdd(histogram_count);
-        if (subgroupElect()) {
-            // one thread inside the warp/subgroup enters this section
-            sums[sID] = sum;
-        }
+    for (uint j = 0; j < g_num_workgroups; j++) {
+        const uint t = g_histograms[RADIX_SORT_BINS * j + lID];
+        local_histogram = (j == wID) ? histogram_count : local_histogram;
+        histogram_count += t;
     }
+
+    // Inclusive Hillis-Steele scan over the bin totals in shared memory.
+    global_offsets[lID] = histogram_count;
     barrier();
-
-    if (lID < RADIX_SORT_BINS) {
-        // const uint sums_prefix_sum = subgroupBroadcast(subgroupExclusiveAdd(sums[lsID]), sID);
-        const uint sums_prefix_sum = subgroupShuffle(subgroupExclusiveAdd(sums[lsID]), sID);
-        const uint global_histogram = sums_prefix_sum + prefix_sum;
-        global_offsets[lID] = global_histogram + local_histogram;
+    for (uint offset = 1U; offset < RADIX_SORT_BINS; offset <<= 1) {
+        const uint v = (lID >= offset) ? global_offsets[lID - offset] : 0U;
+        barrier();
+        global_offsets[lID] += v;
+        barrier();
     }
+    // inclusive -> exclusive, then add this workgroup's offset within the bin
+    global_offsets[lID] = global_offsets[lID] - histogram_count + local_histogram;
+    barrier();
 
     //     ==== scatter keys according to global offsets =====
     const uint flags_bin = lID / 32;

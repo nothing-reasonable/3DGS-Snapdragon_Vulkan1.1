@@ -18,16 +18,14 @@
 // common to all sub-projects/modules.
 
 buildscript {
-    ext {
-        kotlin_version = '1.8.20'
-    }
     repositories {
        google()
        mavenCentral()
     }
     dependencies {
-        classpath 'com.android.tools.build:gradle:8.13.2'
-        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+        // AGP 9.x + Gradle 9.x run on current JDKs (tested with JDK 26).
+        // AGP 9 has built-in Kotlin support, so kotlin-gradle-plugin is not applied.
+        classpath 'com.android.tools.build:gradle:9.5.1'
     }
 }
 

@@ -136,11 +136,13 @@ void ImguiManager::init() {
     init_info.DescriptorPool = static_cast<VkDescriptorPool>(descriptorPool.get());
     init_info.MinImageCount = 2;
     init_info.ImageCount = swapchain->imageCount + 1;
-    init_info.UseDynamicRendering = true;
+    // Vulkan 1.1: no dynamic rendering, use a render pass + framebuffers.
+    createRenderPass();
+    createFramebuffers();
+    init_info.UseDynamicRendering = false;
+    init_info.RenderPass = static_cast<VkRenderPass>(renderPass.get());
+    init_info.Subpass = 0;
     init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    init_info.PipelineRenderingCreateInfo = vk::PipelineRenderingCreateInfo{
-        {}, 1, &swapchain->swapchainFormat
-    };
 
     ImGui_ImplVulkan_Init(&init_info);
 
@@ -170,20 +172,72 @@ void ImguiManager::immediateSubmit(std::function<void(VkCommandBuffer cmd)>&& fu
     }
 }
 
-void ImguiManager::draw(vk::CommandBuffer commandBuffer, uint32_t currentImageIndex, std::function<void(void)> imguiFunction) {
+void ImguiManager::prepare(std::function<void(void)> imguiFunction) {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplAndroid_NewFrame();
     ImGui::NewFrame();
     imguiFunction();
     ImGui::Render();
+    prepared = true;
+}
 
-    vk::RenderingAttachmentInfoKHR attachment_info{
-        swapchain->swapchainImages[currentImageIndex]->imageView.get(), vk::ImageLayout::eColorAttachmentOptimal
+void ImguiManager::draw(vk::CommandBuffer commandBuffer, uint32_t currentImageIndex, std::function<void(void)> imguiFunction) {
+    if (!prepared) {
+        prepare(std::move(imguiFunction));
+    }
+    prepared = false;
+
+    // The image is already in COLOR_ATTACHMENT_OPTIMAL (transitioned by the
+    // Renderer after the compute pass) and the render pass keeps it there; the
+    // Renderer then transitions it to PRESENT_SRC.
+    vk::RenderPassBeginInfo beginInfo{
+        renderPass.get(), framebuffers[currentImageIndex].get(),
+        vk::Rect2D{{0, 0}, swapchain->swapchainExtent}, 0, nullptr
     };
-    vk::RenderingInfoKHR rendering_info{{}, vk::Rect2D{{0, 0}, swapchain->swapchainExtent}, 1, {}, 1, &attachment_info};
-    commandBuffer.beginRenderingKHR(rendering_info);
+    commandBuffer.beginRenderPass(beginInfo, vk::SubpassContents::eInline);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
-    commandBuffer.endRenderingKHR();
+    commandBuffer.endRenderPass();
+}
+
+void ImguiManager::createRenderPass() {
+    vk::AttachmentDescription colorAttachment{
+        {}, swapchain->swapchainFormat, vk::SampleCountFlagBits::e1,
+        vk::AttachmentLoadOp::eLoad,          // keep the splatting result
+        vk::AttachmentStoreOp::eStore,
+        vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
+        vk::ImageLayout::eColorAttachmentOptimal,
+        vk::ImageLayout::eColorAttachmentOptimal
+    };
+    vk::AttachmentReference colorRef{0, vk::ImageLayout::eColorAttachmentOptimal};
+    vk::SubpassDescription subpass{
+        {}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 1, &colorRef
+    };
+    // The Renderer's compute->color-attachment image barrier makes the compute
+    // writes visible; this dependency orders the load against earlier
+    // color-attachment work.
+    vk::SubpassDependency dependency{
+        VK_SUBPASS_EXTERNAL, 0,
+        vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::AccessFlagBits::eColorAttachmentWrite,
+        vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite
+    };
+    renderPass = context->device->createRenderPassUnique(
+        vk::RenderPassCreateInfo{{}, 1, &colorAttachment, 1, &subpass, 1, &dependency});
+}
+
+void ImguiManager::createFramebuffers() {
+    framebuffers.clear();
+    for (auto& image: swapchain->swapchainImages) {
+        vk::ImageView view = image->imageView.get();
+        framebuffers.push_back(context->device->createFramebufferUnique(vk::FramebufferCreateInfo{
+            {}, renderPass.get(), 1, &view,
+            swapchain->swapchainExtent.width, swapchain->swapchainExtent.height, 1
+        }));
+    }
+}
+
+void ImguiManager::recreateFramebuffers() {
+    createFramebuffers();
 }
 
 ImguiManager::~ImguiManager() {

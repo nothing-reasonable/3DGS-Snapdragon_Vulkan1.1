@@ -1,6 +1,8 @@
 #include "Renderer.h"
 
 #include <fstream>
+#include <algorithm>
+#include <android/input.h>
 
 #include "vulkan/Swapchain.h"
 
@@ -23,115 +25,353 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize.h"
 
+// Global memory barrier helper. Used where a dependency crosses pipeline stages
+// (compute <-> transfer <-> host), which per-buffer compute->compute barriers
+// do not cover.
+static void globalBarrier(vk::CommandBuffer cmd,
+                          vk::PipelineStageFlags srcStage, vk::AccessFlags srcAccess,
+                          vk::PipelineStageFlags dstStage, vk::AccessFlags dstAccess) {
+    vk::MemoryBarrier barrier{srcAccess, dstAccess};
+    cmd.pipelineBarrier(srcStage, dstStage, {}, barrier, nullptr, nullptr);
+}
+
 void Renderer::initialize() {
     initializeVulkan();
     createGui();
     loadSceneToGPU();
     createPreprocessPipeline();
     createPrefixSumPipeline();
+    createSortArgsPipeline();
     createRadixSortPipeline();
     createPreprocessSortPipeline();
     createTileBoundaryPipeline();
     createRenderPipeline();
     createCommandPool();
-    recordPreprocessCommandBuffer();
+}
+
+void Renderer::pushTouchEvent(const TouchEvent& event) {
+    std::lock_guard<std::mutex> lock(touchMutex);
+    // Bound the queue in case the render thread stalls (e.g. while loading).
+    if (touchQueue.size() < 1024) {
+        touchQueue.push_back(event);
+    }
+}
+
+// Focus point: the object center. One-finger drags orbit around it and zoom
+// distances are measured to it. It stays fixed in the world: panning only moves
+// the camera, so after moving the object on screen it still rotates in place
+// (rotating the camera around a point keeps that point's screen position).
+float Renderer::distanceToFocus() const {
+    return glm::length(camera.position - focusPoint);
+}
+
+void Renderer::pan(float dx, float dy) {
+    // World units per pixel at the focus depth, so the content under the
+    // fingers follows them.
+    const float h = std::max(1.0f, static_cast<float>(getWindowHeight()));
+    const float tanFovX = std::tan(glm::radians(camera.fov) / 2.0f);
+    const float tanFovY = tanFovX * h / std::max(1.0f, static_cast<float>(getWindowWidth()));
+    const float unitsPerPixel = 2.0f * distanceToFocus() * tanFovY / h;
+    const glm::vec3 right = camera.rotation * glm::vec3(1.0f, 0.0f, 0.0f);
+    const glm::vec3 up = camera.rotation * glm::vec3(0.0f, 1.0f, 0.0f);
+    // Fingers right -> content right -> camera left; fingers down (+y) ->
+    // content down -> camera up.
+    const glm::vec3 translation = (-right * dx + up * dy) * unitsPerPixel;
+    camera.position += translation;
+}
+
+// Step used for discrete camera moves (taps), relative to how far the camera
+// is from the scene, so it behaves the same for small and large scenes.
+float Renderer::movementStep() const {
+    return std::max(0.25f * distanceToFocus(), 0.05f * scene->getRadius());
+}
+
+void Renderer::zoomBy(float factor) {
+    zoomBy(factor, 0.5f * static_cast<float>(getWindowWidth()), 0.5f * static_cast<float>(getWindowHeight()));
+}
+
+void Renderer::zoomBy(float factor, float screenX, float screenY) {
+    // Soft wall: very close views explode into millions of splat/tile pairs,
+    // and a frame that takes too long makes the GPU watchdog reset the device
+    // (VK_ERROR_DEVICE_LOST). Stop zooming in once the view gets that heavy.
+    if (factor < 1.0f && lastRequestedInstances > ZOOM_IN_LIMIT_INSTANCES) {
+        return;
+    }
+    const float distance = distanceToFocus();
+    // Closest zoom distance to the scene center: one scene radius, i.e. the
+    // object fills the screen but the camera stays outside it. Going further
+    // puts the camera inside the splats, where their screen footprints explode
+    // (millions of tile instances, seconds per frame). If the camera started
+    // inside the scene (room captures), allow half of the starting distance.
+    if (initialSceneDistance < 0.0f) {
+        initialSceneDistance = distance;
+    }
+    const float minDistance = std::max(std::min(scene->getRadius(), 0.5f * initialSceneDistance), 1e-4f);
+    const float target = std::max(distance * factor, minDistance);
+    const float delta = distance - target;   // > 0: move forward
+    if (factor < 1.0f && delta <= 0.0f) {
+        return;                               // already at the minimum distance
+    }
+
+    // Camera-space ray through the pixel. Same projection as updateUniforms():
+    // camera looks down -Z, +Y is up, pixel y grows downwards.
+    const float w = std::max(1.0f, static_cast<float>(getWindowWidth()));
+    const float h = std::max(1.0f, static_cast<float>(getWindowHeight()));
+    const float tanFovX = std::tan(glm::radians(camera.fov) / 2.0f);
+    const float tanFovY = tanFovX * h / w;
+    const float ndcX = 2.0f * screenX / w - 1.0f;
+    const float ndcY = 2.0f * screenY / h - 1.0f;
+    glm::vec3 rayCamera = glm::normalize(glm::vec3(ndcX * tanFovX, -ndcY * tanFovY, -1.0f));
+    glm::vec3 ray = glm::normalize(glm::mat3_cast(camera.rotation) * rayCamera);
+    camera.position += ray * delta;
+}
+
+void Renderer::handleTap(float x, float y, std::chrono::steady_clock::time_point downTime) {
+    using namespace std::chrono;
+    const float w = static_cast<float>(getWindowWidth());
+    const float h = static_cast<float>(getWindowHeight());
+    const float centerX1 = w / 3.0f, centerX2 = 2.0f * w / 3.0f;
+    const float centerY1 = h / 6.0f, centerY2 = 5.0f * h / 6.0f;
+    const bool isInButtonArea = (y > h * 0.95f);   // resolution / scene buttons
+
+    // Double tap = two taps whose touch-downs are < 300 ms apart (Android's
+    // standard double-tap timeout), measured with event times, not frames.
+    const bool isDoubleTap = gesture.hasLastTap &&
+                             duration_cast<milliseconds>(downTime - gesture.lastTapDownTime).count() < 300;
+    gesture.hasLastTap = !isDoubleTap;          // a triple tap is double + single
+    gesture.lastTapDownTime = downTime;
+
+    const float step = movementStep();
+    if (x >= centerX1 && x <= centerX2 && y >= centerY1 && y <= centerY2) {
+        if (isDoubleTap) {
+            zoomBy(0.7f, x, y);                 // 30 % closer, toward the tapped point
+        }
+    } else {
+        // Edge taps move the camera sideways (a pan). The focus point (object
+        // center) stays put, so orbiting afterwards turns the object in place.
+        const glm::vec3 right = camera.rotation * glm::vec3(1.0f, 0.0f, 0.0f);
+        const glm::vec3 up = camera.rotation * glm::vec3(0.0f, 1.0f, 0.0f);
+        glm::vec3 move(0.0f);
+        if (x < centerX1 && y >= centerY1 && y <= centerY2) {
+            move = -right * step;   // left
+        } else if (x > centerX2 && y >= centerY1 && y <= centerY2) {
+            move = right * step;    // right
+        } else if (y < centerY1 && x >= centerX1 && x <= centerX2) {
+            move = up * step;       // up
+        } else if (y > centerY2 && x >= centerX1 && x <= centerX2 && !isInButtonArea) {
+            move = -up * step;      // down
+        }
+        camera.position += move;
+    }
+}
+
+// Free (trackball) rotation: horizontal drags turn around the camera's current
+// up axis, vertical drags around its current right axis. There is no limit, so
+// the object can be turned a full 360 degrees in any direction, including over
+// the top and underneath, without flipping at the poles. Outside the scene the
+// camera orbits around the focus point (the object turns in place); inside a
+// scene (room captures) it turns in place.
+void Renderer::orbit(float yaw, float pitch) {
+    const glm::vec3 up = glm::normalize(camera.rotation * glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::vec3 right = glm::normalize(camera.rotation * glm::vec3(1.0f, 0.0f, 0.0f));
+
+    const glm::quat q = glm::angleAxis(yaw, up) * glm::angleAxis(pitch, right);
+    const bool orbitAroundFocus = distanceToFocus() > scene->getRadius();
+    camera.rotation = glm::normalize(q * camera.rotation);
+    if (orbitAroundFocus) {
+        camera.position = focusPoint + q * (camera.position - focusPoint);
+    }
 }
 
 void Renderer::handleInput() {
-//    LOGD("Rotation: %f, %f, %f, %f", camera.rotation[0], camera.rotation[1], camera.rotation[2], camera.rotation[3]);
-//    LOGD("Position: %f, %f, %f", camera.position[0], camera.position[1], camera.position[2]);
-
     using namespace std::chrono;
-    auto now = steady_clock::now();
-    const float speed = 1.0f; // speed factor
 
-    // Get screen height from the window (assuming getWindowHeight() returns the height in pixels)
-    float w = static_cast<float>(getWindowWidth());
-    float h = static_cast<float>(getWindowHeight());
-    // Define the resolution toggle region (bottom 5% of the screen)
-    bool isInButtonArea = (initialTouchY > h * 0.95f);
+    std::vector<TouchEvent> events;
+    {
+        std::lock_guard<std::mutex> lock(touchMutex);
+        events.swap(touchQueue);
+    }
 
-    // Define center region
-    float centerX1 = w / 3.0f;
-    float centerX2 = 2.0f * w / 3.0f;
-    float centerY1 = h / 6.0f;
-    float centerY2 = 5.0f * h / 6.0f;
+    const float tapMovementThreshold = 15.0f;   // pixels
+    auto pinchDistanceOf = [](const TouchEvent& e) {
+        return std::hypot(e.x1 - e.x0, e.y1 - e.y0);
+    };
+    // One-finger drag: the finger movement is not applied directly. It is
+    // added to a pending rotation that is eased in over the next frames (see
+    // the end of this function), which evens out the uneven number of touch
+    // events per frame at low frame rates. Drag right = object turns right,
+    // drag down = object tips toward you.
+    const float radiansPerPixel = 0.005f;
+    auto rotate = [&](float dx, float dy, std::chrono::steady_clock::time_point time) {
+        pendingYaw += -dx * radiansPerPixel;
+        pendingPitch += -dy * radiansPerPixel;
+        dragSamples.push_back({time, dx, dy});
+        while (!dragSamples.empty() &&
+               duration_cast<milliseconds>(time - dragSamples.front().time).count() > 120) {
+            dragSamples.erase(dragSamples.begin());
+        }
+    };
 
-    // If the screen is held down, check how long and if it exceeds 500ms, move camera backward
-    if (isTouching) {
-        auto durationHeld = duration_cast<milliseconds>(now - lastDownTime).count();
-        if (durationHeld > 700) {
-            holdTap = true;
-        } else {
-            holdTap = false;
+    for (const auto& e: events) {
+        switch (e.action) {
+            case AMOTION_EVENT_ACTION_DOWN:
+                gesture.down = true;
+                gesture.moved = false;
+                gesture.multiTouch = false;
+                gesture.pinchDistance = 0.0f;
+                gesture.startX = gesture.lastX = e.x0;
+                gesture.startY = gesture.lastY = e.y0;
+                gesture.downTime = e.time;
+                // Touching the screen catches a spinning object.
+                flingYaw = flingPitch = 0.0f;
+                dragSamples.clear();
+                break;
+
+            case AMOTION_EVENT_ACTION_POINTER_DOWN:
+                // Second finger: this gesture is a pinch from now on. It is
+                // never treated as a tap or a rotation, even after one finger
+                // is lifted, so the camera doesn't jump.
+                if (gesture.down && e.pointerCount >= 2) {
+                    gesture.multiTouch = true;
+                    flingYaw = flingPitch = 0.0f;
+                    gesture.pinchDistance = pinchDistanceOf(e);
+                    gesture.lastMidX = 0.5f * (e.x0 + e.x1);
+                    gesture.lastMidY = 0.5f * (e.y0 + e.y1);
+                    gesture.hasMid = true;
+                }
+                break;
+
+            case AMOTION_EVENT_ACTION_MOVE:
+                if (!gesture.down) {
+                    break;
+                }
+                if (gesture.multiTouch) {
+                    if (e.pointerCount >= 2) {
+                        // Two fingers: moving them together pans (and moves
+                        // the focus point), spreading/pinching zooms toward
+                        // the point between them. Both can happen at once.
+                        const float midX = 0.5f * (e.x0 + e.x1);
+                        const float midY = 0.5f * (e.y0 + e.y1);
+                        if (gesture.hasMid) {
+                            pan(midX - gesture.lastMidX, midY - gesture.lastMidY);
+                        }
+                        gesture.lastMidX = midX;
+                        gesture.lastMidY = midY;
+                        gesture.hasMid = true;
+
+                        const float d = pinchDistanceOf(e);
+                        if (gesture.pinchDistance > 1.0f && d > 1.0f) {
+                            // Fingers apart -> d grows -> factor < 1 -> zoom in.
+                            zoomBy(gesture.pinchDistance / d, midX, midY);
+                        }
+                        gesture.pinchDistance = d;
+                    }
+                } else {
+                    rotate(e.x0 - gesture.lastX, e.y0 - gesture.lastY, e.time);
+                    gesture.lastX = e.x0;
+                    gesture.lastY = e.y0;
+                    if (std::hypot(e.x0 - gesture.startX, e.y0 - gesture.startY) > tapMovementThreshold) {
+                        gesture.moved = true;
+                    }
+                }
+                break;
+
+            case AMOTION_EVENT_ACTION_POINTER_UP:
+                // One finger of a pinch lifted; restart distance/midpoint
+                // tracking if two fingers remain (pointer indices shift).
+                gesture.pinchDistance = 0.0f;
+                gesture.hasMid = false;
+                break;
+
+            case AMOTION_EVENT_ACTION_UP:
+                if (gesture.down && !gesture.multiTouch && !gesture.moved) {
+                    handleTap(gesture.startX, gesture.startY, gesture.downTime);
+                }
+                if (gesture.down && !gesture.multiTouch && gesture.moved && !dragSamples.empty() &&
+                    duration_cast<milliseconds>(e.time - dragSamples.back().time).count() < 80) {
+                    // Released while moving: keep spinning with the velocity
+                    // of the last ~120 ms of the drag (inertia).
+                    float sumX = 0.0f, sumY = 0.0f;
+                    for (const auto& sample: dragSamples) {
+                        sumX += sample.dx;
+                        sumY += sample.dy;
+                    }
+                    const float span = std::max(0.016f,
+                        duration<float>(e.time - dragSamples.front().time).count());
+                    const float maxSpeed = 6.0f;   // rad/s
+                    flingYaw = std::clamp(-sumX * radiansPerPixel / span, -maxSpeed, maxSpeed);
+                    flingPitch = std::clamp(-sumY * radiansPerPixel / span, -maxSpeed, maxSpeed);
+                }
+                dragSamples.clear();
+                gesture.down = false;
+                break;
+
+            case AMOTION_EVENT_ACTION_CANCEL:
+                gesture.down = false;
+                break;
+
+            default:
+                break;
         }
     }
 
-    static bool wasTouchingLastFrame = false;
-    if (!isTouching && wasTouchingLastFrame) {
-        // Finger was just lifted; let's see if it's a tap (distance check).
-        float dx = lastX - initialTouchX;
-        float dy = lastY - initialTouchY;
-        float dist = std::sqrt(dx*dx + dy*dy);
-        const float tapMovementThreshold = 15.0f; // tune as needed
-        bool isTap = (dist < tapMovementThreshold);
-
-        if (isTap) {
-            if (initialTouchX >= centerX1 && initialTouchX <= centerX2 && initialTouchY >= centerY1 && initialTouchY <= centerY2) {
-                // Tap in center region
-                if (doubleTap) {
-                    // Move forward
-                    glm::vec3 forward = glm::normalize(glm::vec3(glm::mat3_cast(camera.rotation) * glm::vec3(0.0f, 0.0f, -1.0f)));
-                    camera.position += forward * speed;
-                }
-            }
-            else {
-                // It's outside the center region.  Check top, bottom, left, right.
-
-                // Tap left region => move left
-                if (initialTouchX < centerX1 && initialTouchY >= centerY1 && initialTouchY <= centerY2) {
-                    glm::vec3 right = camera.rotation * glm::vec3(1.0f, 0.0f, 0.0f);
-                    camera.position -= right * speed; // left
-                }
-                // Tap right region => move right
-                else if (initialTouchX > centerX2 && initialTouchY >= centerY1 && initialTouchY <= centerY2) {
-                    glm::vec3 right = camera.rotation * glm::vec3(1.0f, 0.0f, 0.0f);
-                    camera.position += right * speed; // right
-                }
-                // Tap top region => move up
-                else if (initialTouchY < centerY1 && initialTouchX >= centerX1 && initialTouchX <= centerX2) {
-                    glm::vec3 up = camera.rotation * glm::vec3(0.0f, 1.0f, 0.0f);
-                    camera.position += up * speed;
-                }
-                // Tap bottom region (but not in the resolution toggle area) => move down
-                else if (initialTouchY > centerY2 && initialTouchX >= centerX1 && initialTouchX <= centerX2 && !isInButtonArea) {
-                    glm::vec3 up = camera.rotation * glm::vec3(0.0f, 1.0f, 0.0f);
-                    camera.position -= up * speed;
-                }
-                else {
-
-                }
-            }
-        }
-        // Reset doubleTap after a tap
-        doubleTap = false;
-    } else if (isTouching && holdTap && initialTouchX >= centerX1 && initialTouchX <= centerX2 && initialTouchY >= centerY1 && initialTouchY <= centerY2 && (touchDeltaX == 0.0 && touchDeltaY == 0.0)) {
-        glm::vec3 backward = glm::normalize(glm::vec3(glm::mat3_cast(camera.rotation) * glm::vec3(0.0f, 0.0f, 1.0f)));
-        camera.position += backward * speed;
+    // Over the instance budget (e.g. after panning into the object): ease the
+    // camera back until the view is cheap enough again.
+    if (lastRequestedInstances > MAX_INSTANCES) {
+        lastRequestedInstances = 0;   // one step per measured frame
+        const glm::vec3 forward = glm::normalize(glm::mat3_cast(camera.rotation) * glm::vec3(0.0f, 0.0f, -1.0f));
+        camera.position -= forward * (0.15f * std::max(distanceToFocus(), 0.1f * scene->getRadius()));
     }
 
-    // Rotate camera
-    if (isTouching && (touchDeltaX != 0.0 || touchDeltaY != 0.0)) {
-       camera.rotation = glm::rotate(camera.rotation, static_cast<float>(touchDeltaX) * 0.005f,
-                                     glm::vec3(0.0f, -1.0f, 0.0f));
-       camera.rotation = glm::rotate(camera.rotation, static_cast<float>(touchDeltaY) * 0.005f,
-                                     glm::vec3(-1.0f, 0.0f, 0.0f));
-   }
-    // Reset touch deltas after processing
-    touchDeltaX = 0.0f;
-    touchDeltaY = 0.0f;
+    // Press and hold in the center (> 700 ms, no movement): move away from the
+    // scene. Time based (it used to move 1 unit *per frame*), proportional to
+    // the distance so it feels the same at any zoom level.
+    const auto now = steady_clock::now();
+    float dt = hasLastInputUpdate ? duration<float>(now - lastInputUpdate).count() : 0.0f;
+    dt = std::min(dt, 0.1f);
+    lastInputUpdate = now;
+    hasLastInputUpdate = true;
 
-    wasTouchingLastFrame = isTouching;
+    // Inertia: a released fling keeps adding rotation and slows down.
+    if (flingYaw != 0.0f || flingPitch != 0.0f) {
+        pendingYaw += flingYaw * dt;
+        pendingPitch += flingPitch * dt;
+        const float decay = std::exp(-dt / 0.35f);
+        flingYaw *= decay;
+        flingPitch *= decay;
+        if (std::abs(flingYaw) + std::abs(flingPitch) < 0.05f) {
+            flingYaw = flingPitch = 0.0f;
+        }
+    }
+    // Anything that moves the camera counts as interaction (see the adaptive
+    // resolution in recordFrameCommandBuffers).
+    if (gesture.down || flingYaw != 0.0f || flingPitch != 0.0f ||
+        std::abs(pendingYaw) + std::abs(pendingPitch) > 1e-4f) {
+        lastInteractionTime = now;
+    }
+
+    // Ease the pending rotation in (time constant 50 ms), so each frame turns
+    // by an even amount instead of jumping with the touch-event count.
+    {
+        const float ease = 1.0f - std::exp(-dt / 0.05f);
+        const float yaw = pendingYaw * ease;
+        const float pitch = pendingPitch * ease;
+        pendingYaw -= yaw;
+        pendingPitch -= pitch;
+        if (std::abs(yaw) + std::abs(pitch) > 1e-7f) {
+            orbit(yaw, pitch);
+        }
+    }
+
+    if (gesture.down && !gesture.moved && !gesture.multiTouch &&
+        duration_cast<milliseconds>(now - gesture.downTime).count() > 700) {
+        const float w = static_cast<float>(getWindowWidth());
+        const float h = static_cast<float>(getWindowHeight());
+        if (gesture.startX >= w / 3.0f && gesture.startX <= 2.0f * w / 3.0f &&
+            gesture.startY >= h / 6.0f && gesture.startY <= 5.0f * h / 6.0f) {
+            zoomBy(1.0f + 0.8f * dt, gesture.startX, gesture.startY);   // ~80 % farther per second
+        }
+    }
 }
 
 void Renderer::moveCameraForProfiling() {
@@ -164,14 +404,18 @@ void Renderer::moveCameraForProfiling() {
     }
 }
 
-void Renderer::retrieveTimestamps() {
+void Renderer::retrieveTimestamps(uint32_t slot) {
     std::vector<uint64_t> timestamps(queryManager->nextId);
-    auto res = context->device->getQueryPoolResults(context->queryPool.get(), 0, queryManager->nextId,
+    auto res = context->device->getQueryPoolResults(context->queryPool.get(), slot * QUERIES_PER_FRAME,
+                                                    queryManager->nextId,
                                                     timestamps.size() * sizeof(uint64_t),
                                                     timestamps.data(), sizeof(uint64_t),
-                                                    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+                                                    vk::QueryResultFlagBits::e64);
+    // Never blocks: it is called after this slot's fence, when all of the
+    // slot's queries are available. (It used to wait on the GPU every frame,
+    // which serialized CPU and GPU.)
     if (res != vk::Result::eSuccess) {
-        throw std::runtime_error("Failed to retrieve timestamps");
+        return;
     }
 
     VkPhysicalDeviceProperties properties;
@@ -187,9 +431,10 @@ void Renderer::retrieveTimestamps() {
     }
 }
 
-void Renderer::writeTimestampsToFile() {
+void Renderer::writeTimestampsToFile(uint32_t slot) {
     std::vector<uint64_t> timestamps(queryManager->nextId);
-    auto res = context->device->getQueryPoolResults(context->queryPool.get(), 0, queryManager->nextId,
+    auto res = context->device->getQueryPoolResults(context->queryPool.get(), slot * QUERIES_PER_FRAME,
+                                                    queryManager->nextId,
                                                     timestamps.size() * sizeof(uint64_t),
                                                     timestamps.data(), sizeof(uint64_t),
                                                     vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
@@ -215,7 +460,7 @@ void Renderer::writeTimestampsToFile() {
             file.close();
             linesWritten = 0;
         } else {
-            dataToWrite << "instances: " << totalSumBufferHost->readOne<uint32_t>() << ", ";
+            dataToWrite << "instances: " << lastNumInstances << ", ";
             for (auto& metric: metrics) {
                 // This is in milliseconds
                 dataToWrite << metric.first << ": " << metric.second / 1000000.0 << ", ";
@@ -231,16 +476,21 @@ void Renderer::recreateSwapchain() {
     auto oldExtent = swapchain->swapchainExtent;
     LOGD("Recreating swapchain");
     swapchain->recreate();
-    if (swapchain->swapchainExtent == oldExtent) {
-        return;
+
+    // The swapchain images (and their views) are always new after recreate(),
+    // even when the extent is unchanged, so anything referencing them must be
+    // rebuilt unconditionally: the render pipeline's storage-image descriptors
+    // and the ImGui framebuffers.
+    if (imguiManager) {
+        imguiManager->recreateFramebuffers();
     }
 
-    auto [width, height] = swapchain->swapchainExtent;
-    auto tileX = (width + 16 - 1) / 16;
-    auto tileY = (height + 16 - 1) / 16;
-    tileBoundaryBuffer->realloc(tileX * tileY * sizeof(uint32_t) * 2);
-
-    recordPreprocessCommandBuffer();
+    if (swapchain->swapchainExtent != oldExtent) {
+        auto [width, height] = swapchain->swapchainExtent;
+        auto tileX = (width + 16 - 1) / 16;
+        auto tileY = (height + 16 - 1) / 16;
+        tileBoundaryBuffer->realloc(tileX * tileY * sizeof(uint32_t) * 2);
+    }
     createRenderPipeline();
 }
 
@@ -260,29 +510,14 @@ void Renderer::initializeVulkan() {
     // e.g. tesselation, shading, etc.
     context->selectPhysicalDevice(configuration.physicalDeviceId, surface);
 
+    // Vulkan 1.1 port: the shaders only need core SPIR-V capabilities plus
+    // StorageImageWriteWithoutFormat (render.comp writes the swapchain image).
+    // No shaderInt64 / shaderInt16 / shaderFloat16 / 64-bit atomics / subgroup
+    // arithmetic is required anymore.
     vk::PhysicalDeviceFeatures pdf{};
-    vk::PhysicalDeviceVulkan11Features pdf11{};
-    vk::PhysicalDeviceVulkan12Features pdf12{};
     pdf.shaderStorageImageWriteWithoutFormat = true;
 
-    // we originally had Int64, but the physicalDevice doesn't allow it, only Int16
-    pdf.shaderInt16 = true;
-    // pdf.shaderInt64 = true;
-
-    // This started commented this out...
-    // pdf.robustBufferAccess = true;
-
-    // I added this
-     pdf12.shaderFloat16 = true;
-
-    // This is a Vulkan 1.2 feature that isn't available on our physical device. I don't think we can enable it
-    // can we replace this with the Int16 feature that we do have access to?
-
-    // pdf12.shaderBufferInt64Atomics = true;
-    // pdf12.shaderSharedInt64Atomics = true;
-
-    // represents subset of physical device features that we use
-    context->createLogicalDevice(pdf, pdf11, pdf12);
+    context->createLogicalDevice(pdf);
     LOGD("Created Logical Device");
     context->createDescriptorPool(FRAMES_IN_FLIGHT);
 
@@ -303,6 +538,8 @@ void Renderer::loadSceneToGPU() {
     LOGD("Loading scene to GPU");
     scene = std::make_shared<GSScene>(configuration.assetContent);
     scene->load(context);
+    focusPoint = scene->getCenter();
+    initialSceneDistance = distanceToFocus();
 
     // reset descriptor pool
     context->device->resetDescriptorPool(context->descriptorPool.get());
@@ -310,7 +547,11 @@ void Renderer::loadSceneToGPU() {
 
 void Renderer::createPreprocessPipeline() {
     LOGD("Creating preprocess pipeline");
-    uniformBuffer = Buffer::uniform(context, sizeof(UniformBuffer));
+    // Written with vkCmdUpdateBuffer inside each frame's command buffer.
+    uniformBuffer = std::make_shared<Buffer>(context, sizeof(UniformBuffer),
+                                             vk::BufferUsageFlagBits::eUniformBuffer |
+                                             vk::BufferUsageFlagBits::eTransferDst,
+                                             VMA_MEMORY_USAGE_GPU_ONLY, 0, false, 0, "uniforms");
     vertexAttributeBuffer = Buffer::storage(context, scene->getNumVertices() * sizeof(VertexAttributeBuffer), false);
     tileOverlapBuffer = Buffer::storage(context, scene->getNumVertices() * sizeof(uint32_t), false);
 
@@ -341,7 +582,8 @@ void Renderer::createPreprocessPipeline() {
         preprocessPipeline->build();
         LOGD("preprocessPipeline built OK");
     } catch (std::exception& e) {
-        LOGD("preprocessPipeline FAILED: %s", e.what());
+        LOGO("preprocessPipeline FAILED: %s", e.what());
+        throw;
     }
 }
 
@@ -375,7 +617,6 @@ void Renderer::createPrefixSumPipeline() {
     LOGD("Creating prefix sum pipeline");
     prefixSumPingBuffer = Buffer::storage(context, scene->getNumVertices() * sizeof(uint32_t), false);
     prefixSumPongBuffer = Buffer::storage(context, scene->getNumVertices() * sizeof(uint32_t), false);
-    totalSumBufferHost = Buffer::staging(context, sizeof(uint32_t));
 
     prefixSumPipeline = std::make_shared<ComputePipeline>(
         context, std::make_shared<Shader>(context, "prefix_sum", SPV_PREFIX_SUM, SPV_PREFIX_SUM_len));
@@ -392,8 +633,33 @@ void Renderer::createPrefixSumPipeline() {
         prefixSumPipeline->build();
         LOGD("prefixSumPipeline built OK");
     } catch (std::exception& e) {
-        LOGD("prefixSumPipeline FAILED: %s", e.what());
+        LOGO("prefixSumPipeline FAILED: %s", e.what());
+        throw;
     }
+}
+
+void Renderer::createSortArgsPipeline() {
+    LOGD("Creating sort args pipeline");
+    sortArgsBuffer = std::make_shared<Buffer>(context, 48,
+                                              vk::BufferUsageFlagBits::eStorageBuffer |
+                                              vk::BufferUsageFlagBits::eIndirectBuffer |
+                                              vk::BufferUsageFlagBits::eTransferSrc,
+                                              VMA_MEMORY_USAGE_GPU_ONLY, 0, false, 0, "sortArgs");
+    for (auto& readback: instanceReadback) {
+        readback = Buffer::staging(context, 16);
+    }
+
+    sortArgsPipeline = std::make_shared<ComputePipeline>(
+        context, std::make_shared<Shader>(context, "sort_args", SPV_SORT_ARGS, SPV_SORT_ARGS_len));
+    auto descriptorSet = std::make_shared<DescriptorSet>(context, FRAMES_IN_FLIGHT);
+    descriptorSet->bindBufferToDescriptorSet(0, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
+                                             prefixSumPingBuffer);
+    descriptorSet->bindBufferToDescriptorSet(1, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
+                                             sortArgsBuffer);
+    descriptorSet->build();
+    sortArgsPipeline->addDescriptorSet(0, descriptorSet);
+    sortArgsPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, 3 * sizeof(uint32_t));
+    sortArgsPipeline->build();
 }
 
 void Renderer::createRadixSortPipeline() {
@@ -429,6 +695,8 @@ void Renderer::createRadixSortPipeline() {
                                              sortKBufferOdd);
     descriptorSet->bindBufferToDescriptorSet(1, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
                                              sortHistBuffer);
+    descriptorSet->bindBufferToDescriptorSet(2, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
+                                             sortArgsBuffer);
     descriptorSet->build();
     sortHistPipeline->addDescriptorSet(0, descriptorSet);
     sortHistPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(RadixSortPushConstants));
@@ -436,7 +704,8 @@ void Renderer::createRadixSortPipeline() {
         sortHistPipeline->build();
         LOGD("sortHistPipeline built OK");
     } catch (std::exception& e) {
-        LOGD("sortHistPipeline FAILED: %s", e.what());
+        LOGO("sortHistPipeline FAILED: %s", e.what());
+        throw;
     }
 
     descriptorSet = std::make_shared<DescriptorSet>(context, FRAMES_IN_FLIGHT);
@@ -458,6 +727,8 @@ void Renderer::createRadixSortPipeline() {
                                              sortVBufferEven);
     descriptorSet->bindBufferToDescriptorSet(4, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
                                              sortHistBuffer);
+    descriptorSet->bindBufferToDescriptorSet(5, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
+                                             sortArgsBuffer);
     descriptorSet->build();
     sortPipeline->addDescriptorSet(0, descriptorSet);
     sortPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(RadixSortPushConstants));
@@ -465,7 +736,8 @@ void Renderer::createRadixSortPipeline() {
         sortPipeline->build();
         LOGD("sortPipeline built OK");
     } catch (std::exception& e) {
-        LOGD("sortPipeline FAILED: %s", e.what());
+        LOGO("sortPipeline FAILED: %s", e.what());
+        throw;
     }
 }
 
@@ -488,12 +760,13 @@ void Renderer::createPreprocessSortPipeline() {
     descriptorSet->build();
 
     preprocessSortPipeline->addDescriptorSet(0, descriptorSet);
-    preprocessSortPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t));
+    preprocessSortPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, 2 * sizeof(uint32_t));
     try {
         preprocessSortPipeline->build();
         LOGD("preprocessSortPipeline built OK");
     } catch (std::exception& e) {
-        LOGD("preprocessSortPipeline FAILED: %s", e.what());
+        LOGO("preprocessSortPipeline FAILED: %s", e.what());
+        throw;
     }
 }
 
@@ -513,15 +786,17 @@ void Renderer::createTileBoundaryPipeline() {
     //                                          sortKBufferOdd);
     descriptorSet->bindBufferToDescriptorSet(1, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
                                              tileBoundaryBuffer);
+    descriptorSet->bindBufferToDescriptorSet(2, vk::DescriptorType::eStorageBuffer, vk::ShaderStageFlagBits::eCompute,
+                                             sortArgsBuffer);
     descriptorSet->build();
 
     tileBoundaryPipeline->addDescriptorSet(0, descriptorSet);
-    tileBoundaryPipeline->addPushConstant(vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t));
     try {
         tileBoundaryPipeline->build();
         LOGD("tileBoundaryPipeline built OK");
     } catch (std::exception& e) {
-        LOGD("tileBoundaryPipeline FAILED: %s", e.what());
+        LOGO("tileBoundaryPipeline FAILED: %s", e.what());
+        throw;
     }
 }
 
@@ -553,24 +828,25 @@ void Renderer::createRenderPipeline() {
         renderPipeline->build();
         LOGD("renderPipeline built OK");
     } catch (std::exception& e) {
-        LOGD("renderPipeline FAILED: %s", e.what());
+        LOGO("renderPipeline FAILED: %s", e.what());
+        throw;
     }
 }
 
 void Renderer::draw() {
     auto now = std::chrono::high_resolution_clock::now();
-    
+
     // Initialize the 30-second timer on first frame
     if (!thirtySecondIntervalStarted) {
         thirtySecondIntervalStart = now;
         thirtySecondFrameCount = 0;
         thirtySecondIntervalStarted = true;
     }
-    
+
     // Increment frame counters
     fpsCounter++;
     thirtySecondFrameCount++;
-    
+
     // Current 1-second FPS counter
     auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFpsTime).count();
     if (diff > 1000) {
@@ -579,7 +855,7 @@ void Renderer::draw() {
         fpsCounter = 0;
         lastFpsTime = now;
     }
-    
+
     // Check if 30 seconds have elapsed
     if(profilingMode == FPS) {
         auto thirtySecondDiff = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -598,14 +874,39 @@ void Renderer::draw() {
         }
     }
 
-    auto ret = context->device->waitForFences(inflightFences[currentFrame].get(), VK_TRUE, UINT64_MAX);
+    // Frames are GPU-driven: the whole frame (preprocess -> sort -> render) is
+    // recorded up front and the GPU computes the instance count and the sort
+    // dispatch sizes itself (sort_args.comp). The CPU never waits in the middle
+    // of a frame; it only waits here for the frame that used this slot
+    // FRAMES_IN_FLIGHT frames ago, so it records the next frame while the GPU
+    // is still rendering the previous one and the GPU stays busy.
+    const uint32_t slot = currentFrame;
+    auto ret = context->device->waitForFences(inflightFences[slot].get(), VK_TRUE, UINT64_MAX);
     if (ret != vk::Result::eSuccess) {
         throw std::runtime_error("Failed to wait for fence");
     }
-    context->device->resetFences(inflightFences[currentFrame].get());
+
+    // That frame has finished: read its instance count and GPU timings.
+    if (frameSubmitted[slot]) {
+        const auto* readback = static_cast<const uint32_t*>(instanceReadback[slot]->allocation_info.pMappedData);
+        lastNumInstances = readback[0];
+        const uint32_t requested = readback[2];
+        lastRequestedInstances = requested;
+        if (showMetrics && configuration.enableGui) {
+            retrieveTimestamps(slot);
+        }
+        if (profilingMode == PIPELINE) {
+            writeTimestampsToFile(slot);
+        }
+        if (requested > sortCapacity() && sortCapacity() < MAX_INSTANCES) {
+            // That frame dropped instances; make room for the next frames
+            // (up to the instance budget).
+            growSortBuffers(std::min(requested, MAX_INSTANCES));
+        }
+    }
 
     auto res = context->device->acquireNextImageKHR(swapchain->swapchain.get(), UINT64_MAX,
-                                                    swapchain->imageAvailableSemaphores[currentFrame].get(),
+                                                    swapchain->imageAvailableSemaphores[slot].get(),
                                                     nullptr, &currentImageIndex);
     if (res == vk::Result::eErrorOutOfDateKHR) {
         LOGO("Recreating swapchain");
@@ -615,8 +916,6 @@ void Renderer::draw() {
         throw std::runtime_error("Failed to acquire swapchain image");
     }
 
-startOfRenderLoop:
-
     if(profilingMode == PSNR){
         moveCameraForProfiling();
     } else {
@@ -625,33 +924,32 @@ startOfRenderLoop:
 
     updateUniforms();
 
-    auto submitInfo = vk::SubmitInfo{}.setCommandBuffers(preprocessCommandBuffer.get());
-
-    // preprocessCommandBuffers is null because it's not called with currentFrame = 1 so it's never initialized
-    context->queues[VulkanContext::Queue::COMPUTE].queue.submit(submitInfo, inflightFences[currentFrame].get());
-
-    // Note: not waiting on this will have popping splats when you change views
-    ret= context->device->waitForFences(inflightFences[currentFrame].get(), VK_TRUE, UINT64_MAX);
-    if (ret != vk::Result::eSuccess) {
-        throw std::runtime_error("Failed to wait for fence");
+    guiManager.pushTextMetric("instances", lastNumInstances);
+    guiManager.pushTextMetric("fps", realFps);
+    if (configuration.enableGui && imguiManager) {
+        imguiManager->prepare(std::bind(&GUIManager::buildGui, &guiManager));
     }
-    context->device->resetFences(inflightFences[currentFrame].get());
 
-    if (!recordRenderCommandBuffer()) {
-        goto startOfRenderLoop;
-    }
+    recordFrameCommandBuffers();
+
+    // Two batches in one submit: the compute part doesn't need the swapchain
+    // image, so only the render part waits for it.
     vk::PipelineStageFlags waitStage = vk::PipelineStageFlagBits::eComputeShader;
-    submitInfo = vk::SubmitInfo{}
-            .setWaitSemaphores(swapchain->imageAvailableSemaphores[currentFrame].get())
-            .setCommandBuffers(renderCommandBuffers[currentFrame].get())
-            .setSignalSemaphores(renderFinishedSemaphores[currentFrame].get())
-            .setWaitDstStageMask(waitStage);
-
-    context->queues[VulkanContext::Queue::COMPUTE].queue.submit(submitInfo, inflightFences[currentFrame].get());
+    std::array<vk::SubmitInfo, 2> submitInfos = {
+        vk::SubmitInfo{}.setCommandBuffers(computeCommandBuffers[slot].get()),
+        vk::SubmitInfo{}
+            .setWaitSemaphores(swapchain->imageAvailableSemaphores[slot].get())
+            .setWaitDstStageMask(waitStage)
+            .setCommandBuffers(renderCommandBuffers[slot].get())
+            .setSignalSemaphores(renderFinishedSemaphores[slot].get())
+    };
+    context->device->resetFences(inflightFences[slot].get());
+    context->queues[VulkanContext::Queue::COMPUTE].queue.submit(submitInfos, inflightFences[slot].get());
+    frameSubmitted[slot] = true;
 
     vk::PresentInfoKHR presentInfo{};
     presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &renderFinishedSemaphores[currentFrame].get();
+    presentInfo.pWaitSemaphores = &renderFinishedSemaphores[slot].get();
     presentInfo.swapchainCount = 1;
     presentInfo.pSwapchains = &swapchain->swapchain.get();
     presentInfo.pImageIndices = &currentImageIndex;
@@ -659,17 +957,51 @@ startOfRenderLoop:
     try {
         ret = context->queues[VulkanContext::Queue::PRESENT].queue.presentKHR(presentInfo);
     } catch (vk::OutOfDateKHRError& e) {
+        currentFrame = (currentFrame + 1) % FRAMES_IN_FLIGHT;
         recreateSwapchain();
         return;
     }
 
     currentFrame = (currentFrame + 1) % FRAMES_IN_FLIGHT;
-    
+
     if (ret == vk::Result::eErrorOutOfDateKHR || ret == vk::Result::eSuboptimalKHR) {
         recreateSwapchain();
     } else if (ret != vk::Result::eSuccess) {
         throw std::runtime_error("Failed to present swapchain image");
     }
+}
+
+uint32_t Renderer::sortCapacity() const {
+    return static_cast<uint32_t>(scene->getNumVertices() * sortBufferSizeMultiplier);
+}
+
+// Grows the key/payload/histogram buffers so `requested` instances fit. Rare
+// (only when the view gets much denser), so a full GPU idle is acceptable.
+void Renderer::growSortBuffers(uint32_t requested) {
+    context->device->waitIdle();
+    const auto numVertices = static_cast<uint32_t>(scene->getNumVertices());
+    const auto old = sortBufferSizeMultiplier;
+    while (requested > numVertices * sortBufferSizeMultiplier) {
+        sortBufferSizeMultiplier++;
+    }
+    // Some headroom, so slowly growing instance counts don't realloc every frame,
+    // but never beyond the instance budget.
+    sortBufferSizeMultiplier += std::max(1u, sortBufferSizeMultiplier / 4);
+    while (sortBufferSizeMultiplier > 1 &&
+           static_cast<uint64_t>(numVertices) * (sortBufferSizeMultiplier - 1) >= MAX_INSTANCES) {
+        sortBufferSizeMultiplier--;
+    }
+    LOGO("Reallocating sort buffers. %i -> %i", old, sortBufferSizeMultiplier);
+
+    const uint64_t capacity = sortCapacity();
+    sortKBufferEven->realloc(capacity * sizeof(uint32_t));
+    sortKBufferOdd->realloc(capacity * sizeof(uint32_t));
+    sortVBufferEven->realloc(capacity * sizeof(uint32_t));
+    sortVBufferOdd->realloc(capacity * sizeof(uint32_t));
+
+    const uint64_t blocks = (capacity + numRadixSortBlocksPerWorkgroup - 1) / numRadixSortBlocksPerWorkgroup;
+    const uint64_t numWorkgroups = (blocks + 255) / 256;
+    sortHistBuffer->realloc(std::max<uint64_t>(numWorkgroups, 1) * 256 * sizeof(uint32_t));
 }
 
 void Renderer::run() {
@@ -687,13 +1019,6 @@ void Renderer::run() {
         draw();
 //        float seconds_per_frame = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::high_resolution_clock::now() - before).count();
 
-        if(showMetrics && configuration.enableGui){
-            retrieveTimestamps();
-        }
-
-        if(profilingMode == PIPELINE){
-            writeTimestampsToFile();
-        }
 
 //        frameCounter++;
 //        if (profilingMode == PSNR && frameCounter % 100 == 0) {
@@ -716,7 +1041,8 @@ void Renderer::run() {
             sortKBufferEven.reset();
             sortKBufferOdd.reset();
             sortHistBuffer.reset();
-            totalSumBufferHost.reset();
+            sortArgsBuffer.reset();
+            for (auto& readback: instanceReadback) readback.reset();
             tileBoundaryBuffer.reset();
             sortVBufferEven.reset();
             sortVBufferOdd.reset();
@@ -745,208 +1071,200 @@ void Renderer::createCommandPool() {
 
 void Renderer::writeTimestamp(const std::string &name, vk::UniqueCommandBuffer & buffer){
     if(showMetrics){
-        buffer->writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, context->queryPool.get(),
-                                                queryManager->registerQuery(name));
+        // BOTTOM_OF_PIPE: the timestamp is written once all previous commands
+        // have finished. With COMPUTE_SHADER, Adreno attributed unfinished
+        // earlier work to the next stage (e.g. sort time showed up as render).
+        const uint32_t id = queryManager->registerQuery(name);
+        assert(id < QUERIES_PER_FRAME);
+        buffer->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, context->queryPool.get(),
+                               queryBase + id);
     }
 }
 
-void Renderer::recordPreprocessCommandBuffer() {
-    LOGD("Recording preprocess command buffer");
-    if (!preprocessCommandBuffer) {
-        vk::CommandBufferAllocateInfo allocateInfo = {commandPool.get(), vk::CommandBufferLevel::ePrimary, 1};
-        auto buffers = context->device->allocateCommandBuffersUnique(allocateInfo);
-        preprocessCommandBuffer = std::move(buffers[0]);
-    }
-    preprocessCommandBuffer->reset();
+// Records one frame into the command buffers of slot `currentFrame`:
+//  - computeCommandBuffers: uniforms -> preprocess -> prefix sum -> sort args
+//    -> preprocess sort -> radix sort -> tile boundaries (+ count readback)
+//  - renderCommandBuffers: render into the swapchain image (+ ImGui)
+void Renderer::recordFrameCommandBuffers() {
+    const uint32_t slot = currentFrame;
+    auto allocate = [this](vk::UniqueCommandBuffer& commandBuffer) {
+        if (!commandBuffer) {
+            commandBuffer = std::move(context->device->allocateCommandBuffersUnique(
+                vk::CommandBufferAllocateInfo(commandPool.get(), vk::CommandBufferLevel::ePrimary, 1))[0]);
+        }
+    };
+    allocate(computeCommandBuffers[slot]);
+    allocate(renderCommandBuffers[slot]);
 
-    auto numGroups = (scene->getNumVertices() + 255) / 256;
+    const auto numVertices = static_cast<uint32_t>(scene->getNumVertices());
+    const uint32_t numGroups = (numVertices + 255) / 256;
+    const uint32_t capacity = sortCapacity();
 
-    preprocessCommandBuffer->begin(vk::CommandBufferBeginInfo{});
+    // Each frame slot owns its own range of timestamp queries.
+    queryBase = slot * QUERIES_PER_FRAME;
 
-    preprocessCommandBuffer->resetQueryPool(context->queryPool.get(), 0, context->queryPoolCount);
+    auto& cmd = computeCommandBuffers[slot];
+    cmd->reset({});
+    cmd->begin(vk::CommandBufferBeginInfo{vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    cmd->resetQueryPool(context->queryPool.get(), queryBase, QUERIES_PER_FRAME);
 
-    preprocessPipeline->bind(preprocessCommandBuffer, 0, 0);
-    writeTimestamp("preprocess_start", preprocessCommandBuffer);
-    preprocessCommandBuffer->dispatch(numGroups, 1, 1);
-    tileOverlapBuffer->computeWriteReadBarrier(preprocessCommandBuffer.get());
+    // The previous frame may still be running on the GPU (same queue). Order
+    // this frame after all its compute/transfer work before overwriting the
+    // shared buffers.
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+                  vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+                  vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+                  vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+                  vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+
+    // Camera uniforms go through the command buffer, so they are ordered on the
+    // GPU timeline: the CPU can prepare the next frame's camera while this
+    // frame is still being processed.
+    cmd->updateBuffer(uniformBuffer->buffer, 0, sizeof(UniformBuffer), &frameUniforms);
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eUniformRead);
+
+    // ---- preprocess: project splats, count touched tiles
+    preprocessPipeline->bind(cmd, 0, 0);
+    writeTimestamp("preprocess_start", cmd);
+    cmd->dispatch(numGroups, 1, 1);
+    // preprocess (compute write) -> copy (transfer read)
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderWrite,
+                  vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
+                  vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead);
 
     vk::BufferCopy copyRegion = {0, 0, tileOverlapBuffer->size};
-    preprocessCommandBuffer->copyBuffer(tileOverlapBuffer->buffer, prefixSumPingBuffer->buffer, 1, &copyRegion);
+    cmd->copyBuffer(tileOverlapBuffer->buffer, prefixSumPingBuffer->buffer, 1, &copyRegion);
 
-    prefixSumPingBuffer->computeWriteReadBarrier(preprocessCommandBuffer.get());
+    // copy (transfer write) -> prefix sum (compute read/write)
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+                  vk::PipelineStageFlagBits::eComputeShader,
+                  vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
+    writeTimestamp("preprocess_end", cmd);
 
-    writeTimestamp("preprocess_end", preprocessCommandBuffer);
-
-    prefixSumPipeline->bind(preprocessCommandBuffer, 0, 0);
-    writeTimestamp("prefix_sum_start", preprocessCommandBuffer);
-    const auto iters = static_cast<uint32_t>(std::ceil(std::log2(static_cast<float>(scene->getNumVertices()))));
+    // ---- prefix sum of the tile counts
+    prefixSumPipeline->bind(cmd, 0, 0);
+    writeTimestamp("prefix_sum_start", cmd);
+    const auto iters = static_cast<uint32_t>(std::ceil(std::log2(static_cast<float>(numVertices))));
     for (uint32_t timestep = 0; timestep <= iters; timestep++) {
-        preprocessCommandBuffer->pushConstants(prefixSumPipeline->pipelineLayout.get(),
-                                               vk::ShaderStageFlagBits::eCompute, 0,
-                                               sizeof(uint32_t), &timestep);
-        preprocessCommandBuffer->dispatch(numGroups, 1, 1);
-
-        if (timestep % 2 == 0) {
-            prefixSumPongBuffer->computeWriteReadBarrier(preprocessCommandBuffer.get());
-            prefixSumPingBuffer->computeReadWriteBarrier(preprocessCommandBuffer.get());
-        } else {
-            prefixSumPingBuffer->computeWriteReadBarrier(preprocessCommandBuffer.get());
-            prefixSumPongBuffer->computeReadWriteBarrier(preprocessCommandBuffer.get());
-        }
+        cmd->pushConstants(prefixSumPipeline->pipelineLayout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                           sizeof(uint32_t), &timestep);
+        cmd->dispatch(numGroups, 1, 1);
+        globalBarrier(cmd.get(),
+                      vk::PipelineStageFlagBits::eComputeShader,
+                      vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                      vk::PipelineStageFlagBits::eComputeShader,
+                      vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
     }
+    writeTimestamp("prefix_sum_end", cmd);
 
-    auto totalSumRegion = vk::BufferCopy{(scene->getNumVertices() - 1) * sizeof(uint32_t), 0, sizeof(uint32_t)};
-    if (iters % 2 == 0) {
-        preprocessCommandBuffer->copyBuffer(prefixSumPingBuffer->buffer, totalSumBufferHost->buffer, 1,
-                                            &totalSumRegion);
-    } else {
-        preprocessCommandBuffer->copyBuffer(prefixSumPongBuffer->buffer, totalSumBufferHost->buffer, 1,
-                                            &totalSumRegion);
-    }
+    // ---- instance count and indirect dispatch sizes, computed on the GPU.
+    // After the last (copy) step, ping and pong both hold the final sums.
+    sortArgsPipeline->bind(cmd, 0, 0);
+    const uint32_t argsConstants[3] = {numVertices, capacity, numRadixSortBlocksPerWorkgroup};
+    cmd->pushConstants(sortArgsPipeline->pipelineLayout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                       sizeof(argsConstants), argsConstants);
+    cmd->dispatch(1, 1, 1);
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderWrite,
+                  vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eComputeShader |
+                  vk::PipelineStageFlagBits::eTransfer,
+                  vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
+                  vk::AccessFlagBits::eTransferRead);
 
-    writeTimestamp("prefix_sum_end", preprocessCommandBuffer);
+    // ---- keys (tile | depth) and payloads (splat index) per instance
+    preprocessSortPipeline->bind(cmd, 0, iters % 2 == 0 ? 0 : 1);
+    writeTimestamp("preprocess_sort_start", cmd);
+    const uint32_t tileX = (swapchain->swapchainExtent.width + 16 - 1) / 16;
+    const uint32_t preprocessSortConstants[2] = {tileX, capacity};
+    cmd->pushConstants(preprocessSortPipeline->pipelineLayout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                       sizeof(preprocessSortConstants), preprocessSortConstants);
+    cmd->dispatch(numGroups, 1, 1);
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderWrite,
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderRead);
+    writeTimestamp("preprocess_sort_end", cmd);
 
-    preprocessCommandBuffer->end();
-}
-
-
-bool Renderer::recordRenderCommandBuffer() {
-    if (!renderCommandBuffers[currentFrame]) {
-        auto cmdBuffers = context->device->allocateCommandBuffersUnique(
-                vk::CommandBufferAllocateInfo(commandPool.get(), vk::CommandBufferLevel::ePrimary, 1));
-        renderCommandBuffers[currentFrame] = std::move(cmdBuffers[0]);
-    }
-
-    auto& cmdBuffer = renderCommandBuffers[currentFrame];
-    cmdBuffer->reset({});
-    cmdBuffer->begin(vk::CommandBufferBeginInfo{});
-
-    uint32_t numInstances = totalSumBufferHost->readOne<uint32_t>();
-
-//    if(numInstances != prevNumInstances){
-//        prevNumInstances = numInstances;
-//        LOGO("num Instances %i", numInstances);
-//    }
-//    LOGO("num Instances %i", numInstances);
-
-    guiManager.pushTextMetric("instances", numInstances);
-    guiManager.pushTextMetric("fps", realFps);
-    if (numInstances > scene->getNumVertices() * sortBufferSizeMultiplier) {
-        auto old = sortBufferSizeMultiplier;
-        while (numInstances > scene->getNumVertices() * sortBufferSizeMultiplier) {
-            sortBufferSizeMultiplier++;
-        }
-        LOGO("Reallocating sort buffers. %i -> %i", old, sortBufferSizeMultiplier);
-        sortKBufferEven->realloc(scene->getNumVertices() * sizeof(uint32_t) * sortBufferSizeMultiplier);
-        sortKBufferOdd->realloc(scene->getNumVertices() * sizeof(uint32_t) * sortBufferSizeMultiplier);
-        sortVBufferEven->realloc(scene->getNumVertices() * sizeof(uint32_t) * sortBufferSizeMultiplier);
-        sortVBufferOdd->realloc(scene->getNumVertices() * sizeof(uint32_t) * sortBufferSizeMultiplier);
-
-        uint32_t globalInvocationSize = scene->getNumVertices() * sortBufferSizeMultiplier /
-                                        numRadixSortBlocksPerWorkgroup;
-        uint32_t remainder = scene->getNumVertices() * sortBufferSizeMultiplier % numRadixSortBlocksPerWorkgroup;
-        globalInvocationSize += remainder > 0 ? 1 : 0;
-
-        auto numWorkgroups = (globalInvocationSize + 256 - 1) / 256;
-
-        sortHistBuffer->realloc(numWorkgroups * 256 * sizeof(uint32_t));
-
-        recordPreprocessCommandBuffer();
-        return false;
-    }
-
-#ifdef VKGS_ENABLE_METAL
-    if (numInstances == 0 && __APPLE__) {
-        renderCommandBuffer->end();
-        return true;
-    }
-#endif
-
-    vertexAttributeBuffer->computeWriteReadBarrier(cmdBuffer.get());
-
-    const auto iters = static_cast<uint32_t>(std::ceil(std::log2(static_cast<float>(scene->getNumVertices()))));
-    auto numGroups = (scene->getNumVertices() + 255) / 256;
-    preprocessSortPipeline->bind(cmdBuffer, 0, iters % 2 == 0 ? 0 : 1);
-    writeTimestamp("preprocess_sort_start", cmdBuffer);
-    uint32_t tileX = (swapchain->swapchainExtent.width + 16 - 1) / 16;
-    // assert(tileX == 50);
-    cmdBuffer->pushConstants(preprocessSortPipeline->pipelineLayout.get(),
-                                           vk::ShaderStageFlagBits::eCompute, 0,
-                                           sizeof(uint32_t), &tileX);
-    cmdBuffer->dispatch(numGroups, 1, 1);
-
-    sortKBufferEven->computeWriteReadBarrier(cmdBuffer.get());
-
-    writeTimestamp("preprocess_sort_end", cmdBuffer);
-
-    assert(numInstances <= scene->getNumVertices() * sortBufferSizeMultiplier);
-    writeTimestamp("sort_start", cmdBuffer);
-    for (int i = 0; i < 8; i++) {
-        std::string i_string = std::to_string(i);
-//        writeTimestamp("hist_" + i_string + "_start", cmdBuffer);
-
-        sortHistPipeline->bind(cmdBuffer, 0, i % 2 == 0 ? 0 : 1);
-        auto invocationSize = (numInstances + numRadixSortBlocksPerWorkgroup - 1) / numRadixSortBlocksPerWorkgroup;
-        invocationSize = (invocationSize + 255) / 256;
-
+    // ---- radix sort, sized by the GPU-computed args (dispatch indirect)
+    writeTimestamp("sort_start", cmd);
+    // Keys are 32 bit (16-bit tile id | 16-bit depth), so exactly 4 passes of
+    // 8 bits. Shifts >= 32 are undefined in GLSL, so never go beyond 4. An even
+    // number of passes leaves the sorted result in the *Even buffers, which is
+    // what the tile boundary and render pipelines bind (descriptor set 0).
+    static_assert(RADIX_SORT_PASSES % 2 == 0, "sort result must end in the even buffers");
+    for (int i = 0; i < RADIX_SORT_PASSES; i++) {
         RadixSortPushConstants pushConstants{};
-        pushConstants.g_num_elements = numInstances;
-        pushConstants.g_num_blocks_per_workgroup = numRadixSortBlocksPerWorkgroup;
-        // THIS AFFECTS THE NOISE!
         pushConstants.g_shift = i * 8;
-        pushConstants.g_num_workgroups = invocationSize;
-        cmdBuffer->pushConstants(sortHistPipeline->pipelineLayout.get(),
-                                           vk::ShaderStageFlagBits::eCompute, 0,
-                                           sizeof(RadixSortPushConstants), &pushConstants);
+        pushConstants.g_num_blocks_per_workgroup = numRadixSortBlocksPerWorkgroup;
 
-        cmdBuffer->dispatch(invocationSize, 1, 1);
+        sortHistPipeline->bind(cmd, 0, i % 2 == 0 ? 0 : 1);
+        cmd->pushConstants(sortHistPipeline->pipelineLayout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                           sizeof(RadixSortPushConstants), &pushConstants);
+        cmd->dispatchIndirect(sortArgsBuffer->buffer, SORT_DISPATCH_OFFSET);
+        globalBarrier(cmd.get(),
+                      vk::PipelineStageFlagBits::eComputeShader,
+                      vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                      vk::PipelineStageFlagBits::eComputeShader,
+                      vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
 
-        sortHistBuffer->computeWriteReadBarrier(cmdBuffer.get());
-
-//        writeTimestamp("hist_" + i_string + "_end", cmdBuffer);
-//        writeTimestamp("sort_" + i_string + "_start", cmdBuffer);
-
-        sortPipeline->bind(cmdBuffer, 0, i % 2 == 0 ? 0 : 1);
-        cmdBuffer->pushConstants(sortPipeline->pipelineLayout.get(),
-                                           vk::ShaderStageFlagBits::eCompute, 0,
-                                           sizeof(RadixSortPushConstants), &pushConstants);
-        cmdBuffer->dispatch(invocationSize, 1, 1);
-
-        if (i % 2 == 0) {
-            sortKBufferOdd->computeWriteReadBarrier(cmdBuffer.get());
-            sortVBufferOdd->computeWriteReadBarrier(cmdBuffer.get());
-        } else {
-            sortKBufferEven->computeWriteReadBarrier(cmdBuffer.get());
-            sortVBufferEven->computeWriteReadBarrier(cmdBuffer.get());
-        }
-//        writeTimestamp("sort_" + i_string + "_end", cmdBuffer);
+        sortPipeline->bind(cmd, 0, i % 2 == 0 ? 0 : 1);
+        cmd->pushConstants(sortPipeline->pipelineLayout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                           sizeof(RadixSortPushConstants), &pushConstants);
+        cmd->dispatchIndirect(sortArgsBuffer->buffer, SORT_DISPATCH_OFFSET);
+        globalBarrier(cmd.get(),
+                      vk::PipelineStageFlagBits::eComputeShader,
+                      vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                      vk::PipelineStageFlagBits::eComputeShader,
+                      vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
     }
-    writeTimestamp("sort_end", cmdBuffer);
+    writeTimestamp("sort_end", cmd);
 
-    cmdBuffer->fillBuffer(tileBoundaryBuffer->buffer, 0, VK_WHOLE_SIZE, 0);
+    // ---- tile boundaries (start/end of every tile's range in the sorted list)
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderRead,
+                  vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite);
+    cmd->fillBuffer(tileBoundaryBuffer->buffer, 0, VK_WHOLE_SIZE, 0);
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+                  vk::PipelineStageFlagBits::eComputeShader,
+                  vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
 
-    Utils::BarrierBuilder().queueFamilyIndex(context->queues[VulkanContext::Queue::COMPUTE].queueFamily)
-            .addBufferBarrier(tileBoundaryBuffer, vk::AccessFlagBits::eTransferWrite,
-                              vk::AccessFlagBits::eShaderWrite)
-            .build(cmdBuffer.get(), vk::PipelineStageFlagBits::eTransfer,
-                   vk::PipelineStageFlagBits::eComputeShader);
+    tileBoundaryPipeline->bind(cmd, 0, 0);
+    writeTimestamp("tile_boundary_start", cmd);
+    cmd->dispatchIndirect(sortArgsBuffer->buffer, TILE_DISPATCH_OFFSET);
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderWrite,
+                  vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderRead);
+    writeTimestamp("tile_boundary_end", cmd);
 
-    // Since we have 64 bit keys, the sort result is always in the even buffer
-    tileBoundaryPipeline->bind(cmdBuffer, 0, 0);
-    writeTimestamp("tile_boundary_start", cmdBuffer);
-    cmdBuffer->pushConstants(tileBoundaryPipeline->pipelineLayout.get(),
-                                       vk::ShaderStageFlagBits::eCompute, 0,
-                                       sizeof(uint32_t), &numInstances);
-    cmdBuffer->dispatch((numInstances + 255) / 256, 1, 1);
+    // ---- instance counts for the CPU (read after this frame's fence)
+    vk::BufferCopy argsRegion = {0, 0, 3 * sizeof(uint32_t)};
+    cmd->copyBuffer(sortArgsBuffer->buffer, instanceReadback[slot]->buffer, 1, &argsRegion);
+    globalBarrier(cmd.get(),
+                  vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+                  vk::PipelineStageFlagBits::eHost, vk::AccessFlagBits::eHostRead);
+    cmd->end();
 
-    tileBoundaryBuffer->computeWriteReadBarrier(cmdBuffer.get());
-    writeTimestamp("tile_boundary_end", cmdBuffer);
+    // ================= render part (waits for the swapchain image)
+    auto& cmdBuffer = renderCommandBuffers[slot];
+    cmdBuffer->reset({});
+    cmdBuffer->begin(vk::CommandBufferBeginInfo{vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 
     renderPipeline->bind(cmdBuffer, 0, std::vector<uint32_t>{0, currentImageIndex});
     writeTimestamp("render_start", cmdBuffer);
 
     auto [width, height] = swapchain->swapchainExtent;
-    uint32_t constants[3] = {width, height, isUsingHalfResolution() ? 1u : 0u};
+    // Adaptive resolution: while the user is rotating / zooming / panning (and
+    // shortly after), shade at half resolution for a higher frame rate; the
+    // full-resolution image comes back 200 ms after the motion stops.
+    const bool interacting = std::chrono::steady_clock::now() - lastInteractionTime <
+                             std::chrono::milliseconds(200);
+    const bool halfResolution = isUsingHalfResolution() || interacting;
+    uint32_t constants[3] = {width, height, halfResolution ? 1u : 0u};
     cmdBuffer->pushConstants(renderPipeline->pipelineLayout.get(),
                                        vk::ShaderStageFlagBits::eCompute, 0,
                                        sizeof(uint32_t) * 3, constants);
@@ -957,22 +1275,22 @@ bool Renderer::recordRenderCommandBuffer() {
     imageMemoryBarrier.newLayout = vk::ImageLayout::eGeneral;
     imageMemoryBarrier.image = swapchain->swapchainImages[currentImageIndex]->image;
     imageMemoryBarrier.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-    imageMemoryBarrier.srcAccessMask = vk::AccessFlagBits::eNoneKHR;
+    imageMemoryBarrier.srcAccessMask = {};
     imageMemoryBarrier.dstAccessMask = vk::AccessFlagBits::eShaderWrite;
     imageMemoryBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     imageMemoryBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    cmdBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+    // srcStage must be the stage the imageAvailable semaphore is waited on
+    // (eComputeShader, see draw()). With eTopOfPipe the layout transition is not
+    // ordered after the acquire and can race with the presentation engine.
+    cmdBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
                                          vk::PipelineStageFlagBits::eComputeShader,
                                          vk::DependencyFlagBits::eByRegion, nullptr, nullptr, imageMemoryBarrier);
 
-    // When in half resolution mode, we dispatch half the work groups
-    if (isUsingHalfResolution()) {
-        uint32_t halfWidth = (width + 1) / 2;
-        uint32_t halfHeight = (height + 1) / 2;
-        cmdBuffer->dispatch((halfWidth + 15) / 16, (halfHeight + 15) / 16, 1);
-    } else {
-        cmdBuffer->dispatch((width + 15) / 16, (height + 15) / 16, 1);
-    }
+    // One workgroup per 16x16 screen tile in both modes. In half resolution,
+    // render.comp shades one pixel per 2x2 block inside each tile (the tile's
+    // splat list is shared through workgroup memory, so a workgroup must map to
+    // exactly one tile).
+    cmdBuffer->dispatch((width + 15) / 16, (height + 15) / 16, 1);
 
     // image layout transition: general -> present
     imageMemoryBarrier.oldLayout = vk::ImageLayout::eGeneral;
@@ -982,7 +1300,9 @@ bool Renderer::recordRenderCommandBuffer() {
 
     if (configuration.enableGui) {
         imageMemoryBarrier.newLayout = vk::ImageLayout::eColorAttachmentOptimal;
-        imageMemoryBarrier.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+        // The ImGui render pass uses loadOp = LOAD, so the attachment is read too.
+        imageMemoryBarrier.dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead |
+                                           vk::AccessFlagBits::eColorAttachmentWrite;
         cmdBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
                                              vk::PipelineStageFlagBits::eColorAttachmentOutput,
                                              vk::DependencyFlagBits::eByRegion, nullptr, nullptr, imageMemoryBarrier);
@@ -1005,12 +1325,10 @@ bool Renderer::recordRenderCommandBuffer() {
         imageMemoryBarrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
 
         cmdBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                                             vk::PipelineStageFlagBits::eComputeShader,
+                                             vk::PipelineStageFlagBits::eBottomOfPipe,
                                              vk::DependencyFlagBits::eByRegion, nullptr, nullptr, imageMemoryBarrier);
     }
     cmdBuffer->end();
-
-    return true;
 }
 
 void Renderer::updateUniforms() {
@@ -1047,7 +1365,11 @@ void Renderer::updateUniforms() {
     data.proj_mat[3][1] *= -1.0f;
     data.tan_fovx = tan_fovx;
     data.tan_fovy = tan_fovy;
-    uniformBuffer->upload(&data, sizeof(UniformBuffer), 0);
+    // Scene-relative near cull: large (room-scale) scenes keep the original
+    // 0.2, small objects get a proportionally smaller value so zooming in
+    // doesn't cull the parts closest to the camera.
+    data.near_plane = std::min(0.2f, 0.05f * scene->getRadius());
+    frameUniforms = data;   // uploaded by the frame's command buffer
 }
 
 float Renderer::computePSNR(const std::vector<float>& rendered, const std::vector<float>& groundTruth, float maxValue) {
